@@ -153,6 +153,14 @@ export interface Mpeg2TsPlayerOptions {
    */
   passthrough?: boolean;
   /**
+   * Keep converting past the end of what the server has so far, for an input
+   * that is still being written (a recording in progress). The conversion waits
+   * for more bytes rather than ending, so the playhead can follow the file as
+   * it grows. Turn it off to let the conversion end at the last byte that was
+   * there. Can be changed while a load is running; see `follow`.
+   */
+  follow?: boolean;
+  /**
    * How many workers convert pictures alongside the one running the
    * conversion.
    *
@@ -340,11 +348,14 @@ export class Mpeg2TsPlayer extends EventTarget {
   /** Whether deinterlacing was asked for. */
   #wanted = false;
   #destroyed = false;
+  /** See `follow`. Kept here so a load started later takes the same answer. */
+  #follow: boolean;
 
   constructor(video: HTMLVideoElement, options: Mpeg2TsPlayerOptions = {}) {
     super();
     this.video = video;
     this.#options = options;
+    this.#follow = options.follow ?? false;
     const preference = options.mediaSource ?? "auto";
     this.#sinkKind =
       preference === "auto"
@@ -356,6 +367,24 @@ export class Mpeg2TsPlayer extends EventTarget {
     for (const name of TIMED_EVENTS)
       this.video.addEventListener(name, this.#onTimedEvent);
     if (options.deinterlace) this.deinterlace = true;
+  }
+
+  /**
+   * Whether the conversion keeps reading an input that is still growing. See
+   * `Mpeg2TsPlayerOptions.follow`. Setting it while a load is running takes
+   * effect at the next point where the conversion would have ended.
+   */
+  get follow(): boolean {
+    return this.#follow;
+  }
+
+  set follow(value: boolean) {
+    this.#follow = value;
+    this.#worker?.postMessage({
+      type: "follow",
+      id: this.#generation,
+      follow: value,
+    } satisfies Command);
   }
 
   get state(): PlayerState {
@@ -573,6 +602,7 @@ export class Mpeg2TsPlayer extends EventTarget {
         this.#options.audioGainSteps ??
         0,
       passthrough: this.#options.passthrough ?? false,
+      follow: this.#follow,
       pictureWorkers: this.#options.pictureWorkers,
       serviceId: this.#options.serviceId ?? null,
       sink: this.#sinkKind,

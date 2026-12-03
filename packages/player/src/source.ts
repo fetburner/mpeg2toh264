@@ -58,7 +58,8 @@ export function isRangeNotSatisfiable(error: unknown): boolean {
  * True only when the failed reopen asked at or past the total the server
  * stated and the failure carries a structured 416. Inputs whose length was
  * never stated do not drain this way. A growing file with a stated length
- * may finish at the reported end; this is not a tail-following protocol.
+ * may finish at the reported end; unless the load follows it (see
+ * `Mpeg2TsPlayerOptions.follow`), this is not a tail-following protocol.
  * A 416 below the known total means the file changed
  * under the load and stays fatal, as does every other failure.
  */

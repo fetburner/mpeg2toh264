@@ -14,35 +14,43 @@ const tree = ts.createSourceFile(
   true,
 );
 const readings = [];
+const reopens = [];
 function visit(node) {
   if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "reading")
     readings.push(node.initializer.getText(tree));
+  if (ts.isMethodDeclaration(node) && node.name.getText(tree) === "#reopen")
+    reopens.push(node.getText(tree));
   ts.forEachChild(node, visit);
 }
 visit(tree);
 assert.equal(readings.length, 1, "production reading loop must be unambiguous");
+assert.equal(reopens.length, 1, "production reopen must be unambiguous");
 const [reading] = readings;
+const [reopenMethod] = reopens;
 const server = await createServer({
   server: { middlewareMode: true },
   optimizeDeps: { noDiscovery: true, include: [] },
 });
 try {
-  const { isRangeExhaustion, withRangeContext } = await server.ssrLoadModule(
-    "/packages/player/src/source.ts",
-  );
+  const { isRangeExhaustion, isRangeNotSatisfiable, withRangeContext } =
+    await server.ssrLoadModule("/packages/player/src/source.ts");
   const js = ts.transpileModule(
-    `class Reader {
+    `let openSource;
+  class Reader {
     #command = {url: "test", id: 1};
     #leg = {signal: {aborted:false}};
-    #totalBytes; #readingMs = 0;
+    #totalBytes; #readingMs = 0; #follow = false;
     #running() {return !this.#leg.signal.aborted;}
+    #grow() {}
+    ${reopenMethod}
     constructor(total) {this.#totalBytes = total;}
+    setFollow(follow) {this.#follow = follow;}
     async run(source, reopen, abort) {
       const leg=1, id=1, chunks=[];
       const available={set(){}, abandon(){}}, refill={set(){}, async wait(){}, abandon(){}};
       let queuedBytes=0, nextByte=source.offset, response=source;
       let ended=false, readError=null, firstRead=true;
-      const openSource=async()=>{if(abort)this.#leg.signal.aborted=true; return reopen();};
+      openSource=async()=>{if(abort)this.#leg.signal.aborted=true; return reopen();};
       const reading=${reading};
       await reading;
       return {ended, readError, chunks:chunks.length, nextByte};
@@ -52,17 +60,23 @@ try {
   ).outputText;
   const Reader = new Function(
     "isRangeExhaustion",
+    "isRangeNotSatisfiable",
     "withRangeContext",
     "INPUT_QUEUE_HIGH_WATER_BYTES",
     "MAX_TRANSCODE_CHUNK_BYTES",
+    "FOLLOW_POLL_MS",
+    "sleep",
     "post",
     "mark",
     `${js}; return Reader;`,
   )(
     isRangeExhaustion,
+    isRangeNotSatisfiable,
     withRangeContext,
     1,
     10,
+    0,
+    async () => {},
     () => {},
     () => {},
   );
@@ -114,7 +128,48 @@ try {
   assert.equal(r.readError, null);
   assert.equal(r.ended, true);
   assert.equal(r.chunks, 0);
-  console.log("production range reading: 7 cases passed");
+  // Following a file still being written, the end of a response and a 416
+  // both mean the writer has not got there yet: reading goes on from the next
+  // byte once the file grows, and ends at the last byte once following stops.
+  let reader = new Reader(null);
+  reader.setFollow(true);
+  const steps = [
+    refused,
+    async () => chunk(),
+    async () => {
+      reader.setFollow(false);
+      throw error416();
+    },
+    refused,
+  ];
+  let opens = 0;
+  r = await reader.run(
+    sourceWith(async () => ({ done: true })),
+    () => steps[opens++](),
+    false,
+  );
+  assert.equal(r.readError, null);
+  assert.equal(r.ended, true);
+  assert.equal(r.chunks, 1);
+  assert.equal(r.nextByte, 2);
+  assert.equal(opens, 4);
+  // Following waits out only a 416; any other failure still stops the load.
+  // Were it waited out too, following stops at the third try so that the
+  // case ends instead of retrying for ever.
+  reader = new Reader(null);
+  reader.setFollow(true);
+  opens = 0;
+  r = await reader.run(
+    sourceWith(async () => ({ done: true })),
+    async () => {
+      if (++opens === 3) reader.setFollow(false);
+      throw new Error("network failed");
+    },
+    false,
+  );
+  assert.ok(r.readError instanceof Error);
+  assert.equal(opens, 1);
+  console.log("production range reading: 9 cases passed");
 } finally {
   await server.close();
 }

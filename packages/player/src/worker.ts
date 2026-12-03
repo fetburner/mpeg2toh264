@@ -29,6 +29,7 @@ import {
 import { defaultPoolSize, PicturePool } from "./pool.js";
 import {
   isRangeExhaustion,
+  isRangeNotSatisfiable,
   openSource,
   readSlice,
   readTail,
@@ -56,6 +57,22 @@ const TICKS_PER_SECOND = 90_000;
  * end wants anyway.
  */
 const MINIMUM_SEEK_TAIL_BYTES = 1 << 20;
+
+/**
+ * How long a following conversion waits before asking whether an input that
+ * was out of bytes has grown. A recording gains a picture every few tens of
+ * milliseconds, so a second is slow enough not to hammer the server.
+ */
+const FOLLOW_POLL_MS = 1000;
+
+/**
+ * How often a following conversion looks at the end of the input again.
+ *
+ * The length is only ever read from the tail, which costs a request, and it
+ * moves much more slowly than the input is read. Five seconds keeps the
+ * playhead's timeline close to the file without a request per reopen.
+ */
+const FOLLOW_REMEASURE_MS = 5000;
 
 /**
  * The most input handed to one synchronous WASM call.
@@ -103,6 +120,25 @@ function mark(id: number, name: TimingMark): void {
     id,
     name,
     at: performance.timeOrigin + performance.now(),
+  });
+}
+
+/**
+ * Resolve after `ms`, or reject with the signal's reason if it aborts first, so
+ * a wait cannot hold up a seek or a stop.
+ */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -268,6 +304,10 @@ class Playback {
   #totalBytes: number | null = null;
   /** Whether the end of the file has been asked for; see `#measure`. */
   #measured = false;
+  /** When the end of the input was last looked at; see `#grow`. */
+  #measuredAt = 0;
+  /** Whether to keep reading past the end of an input still being written. */
+  #follow: boolean;
   /** The PES timestamp presentation time zero stands for. */
   #origin: number | null = null;
   /** The last timestamp in the file, once the tail has been read. */
@@ -280,6 +320,7 @@ class Playback {
 
   constructor(command: LoadCommand) {
     this.#command = command;
+    this.#follow = command.follow;
     const sink =
       command.sink === "worker"
         ? createWorkerSink(command)
@@ -290,6 +331,11 @@ class Playback {
 
   get id(): number {
     return this.#command.id;
+  }
+
+  /** Take a new answer to `follow`; see `Mpeg2TsPlayerOptions.follow`. */
+  setFollow(follow: boolean): void {
+    this.#follow = follow;
   }
 
   /** Read the file from the beginning. */
@@ -494,6 +540,7 @@ class Playback {
    * it arrives, which is what it did before any of this existed.
    */
   async #measure(): Promise<void> {
+    this.#measuredAt = performance.now();
     try {
       const tail = await readTail(
         this.#command.url,
@@ -507,6 +554,83 @@ class Playback {
       this.#announceDuration();
     } catch {
       // An input that cannot be measured is one to play as it comes.
+    }
+  }
+
+  /**
+   * Take what a reopened response says about the length, and look at the end
+   * of the input again once the last look is old enough.
+   */
+  #grow(totalBytes: number | null): void {
+    if (!this.#follow) return;
+    if (
+      totalBytes !== null &&
+      (this.#totalBytes === null || totalBytes > this.#totalBytes)
+    )
+      this.#totalBytes = totalBytes;
+    if (performance.now() - this.#measuredAt < FOLLOW_REMEASURE_MS) return;
+    void this.#updateDuration();
+  }
+
+  /**
+   * Read the end of an input that is still growing, and extend the duration if
+   * it now runs further. Only ever grows: a shorter answer is a stale read.
+   */
+  async #updateDuration(): Promise<void> {
+    this.#measuredAt = performance.now();
+    try {
+      const tail = await readTail(
+        this.#command.url,
+        TAIL_PROBE_BYTES,
+        this.#life.signal,
+      );
+      if (!tail || this.#command.id !== current) return;
+      if (this.#totalBytes === null || tail.totalBytes > this.#totalBytes)
+        this.#totalBytes = tail.totalBytes;
+      const end = lastTimestamp(tail.data);
+      if (end === null || this.#origin === null) return;
+      this.#endTicks = end;
+      const duration = ticksSince(this.#origin, end) / TICKS_PER_SECOND;
+      if (!(duration > (this.#duration ?? 0))) return;
+      this.#duration = duration;
+      post({ type: "seekable", id: this.#command.id, duration });
+      this.#mseSink?.setDuration(duration);
+    } catch {
+      // Same as #measure: the length stays what it was.
+    }
+  }
+
+  /**
+   * Open the input again at `offset`, for a conversion that is following a
+   * growing file. Null means the file has ended for good.
+   *
+   * A 416 while following means the reader has caught up with the writer, so
+   * this waits and asks again. Once following is switched off it asks one last
+   * time and then ends, so the conversion finishes at the last byte there is.
+   * A 416 when not following goes to the caller, which decides as it always
+   * did whether it is the end of the input.
+   */
+  async #reopen(
+    leg: number,
+    signal: AbortSignal,
+    offset: number,
+  ): Promise<Source | null> {
+    const following = this.#follow;
+    let last = false;
+    for (;;) {
+      try {
+        return await openSource(this.#command.url, signal, offset);
+      } catch (error) {
+        if (!isRangeNotSatisfiable(error) || !following) throw error;
+        if (!this.#follow) {
+          if (last) return null;
+          last = true;
+          continue;
+        }
+        await sleep(FOLLOW_POLL_MS, signal);
+        if (!this.#running(leg)) return null;
+        if (!this.#follow) last = true;
+      }
     }
   }
 
@@ -640,19 +764,16 @@ class Playback {
     // has drained below the low-water mark.
     const reading = (async (): Promise<void> => {
       try {
-        while (this.#running(leg)) {
+        reading: while (this.#running(leg)) {
           if (queuedBytes >= INPUT_QUEUE_HIGH_WATER_BYTES) {
             refill.set(false);
             await refill.wait();
             if (!this.#running(leg)) return;
           }
           if (!response) {
+            let next: Source | null;
             try {
-              response = await openSource(
-                this.#command.url,
-                this.#leg!.signal,
-                nextByte,
-              );
+              next = await this.#reopen(leg, this.#leg!.signal, nextByte);
             } catch (error) {
               // Only a refused reopen can complete a known finite range.
               // Reader and queue failures must never masquerade as EOF.
@@ -665,6 +786,13 @@ class Playback {
               throw error;
             }
             if (!this.#running(leg)) return;
+            if (!next) {
+              ended = true;
+              available.set(true);
+              return;
+            }
+            response = next;
+            this.#grow(response.totalBytes);
           }
           const reader = response.stream.getReader();
           let reopen = false;
@@ -675,6 +803,12 @@ class Playback {
             if (!this.#running(leg)) return;
             if (result.done) {
               response.close();
+              if (this.#follow && response.resumable) {
+                // The input may have grown since this response was cut short:
+                // reopen at the next byte rather than end here.
+                response = null;
+                continue reading;
+              }
               ended = true;
               available.set(true);
               return;
@@ -992,6 +1126,9 @@ self.onmessage = (event: MessageEvent<Command>) => {
   }
   if (command.id !== current) return;
   switch (command.type) {
+    case "follow":
+      playback?.setFollow(command.follow);
+      break;
     case "stop":
       abandon();
       break;
