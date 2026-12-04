@@ -85,6 +85,22 @@ export interface Mpeg2TsPlayerOptions {
      */
     passthrough?: boolean;
     /**
+     * Keep converting past the end of what the server has so far, for an input
+     * that is still being written (a recording in progress). The conversion waits
+     * for more bytes rather than ending, so the playhead can follow the file as
+     * it grows. Turn it off to let the conversion end at the last byte that was
+     * there. Can be changed while a load is running; see `follow`.
+     */
+    follow?: boolean;
+    /**
+     * Put presentation time zero on the first video picture's own timestamp, so
+     * the picture a viewer sees first is at zero and the clock reads the source's
+     * own time. Sound that began before that picture is dropped up to it. Off by
+     * default, which keeps time zero ahead of the first video or sound. Read when
+     * a load starts.
+     */
+    zeroAtFirstVideo?: boolean;
+    /**
      * How many workers convert pictures alongside the one running the
      * conversion.
      *
@@ -228,6 +244,13 @@ export declare class Mpeg2TsPlayer extends EventTarget {
     #private;
     readonly video: HTMLVideoElement;
     constructor(video: HTMLVideoElement, options?: Mpeg2TsPlayerOptions);
+    /**
+     * Whether the conversion keeps reading an input that is still growing. See
+     * `Mpeg2TsPlayerOptions.follow`. Setting it while a load is running takes
+     * effect at the next point where the conversion would have ended.
+     */
+    get follow(): boolean;
+    set follow(value: boolean);
     get state(): PlayerState;
     /**
      * How long the input is, or null while it is a stream that plays as it

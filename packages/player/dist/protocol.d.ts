@@ -148,6 +148,13 @@ export interface LoadCommand {
      */
     passthrough: boolean;
     /**
+     * Keep reading past the end of what the server has so far, for an input that
+     * is still being written. See `Mpeg2TsPlayerOptions.follow`.
+     */
+    follow: boolean;
+    /** See `Mpeg2TsPlayerOptions.zeroAtFirstVideo`. */
+    zeroAtFirstVideo: boolean;
+    /**
      * How many workers convert pictures alongside the one that owns the session.
      *
      * A group of pictures divides into frames that have nothing to say to each
@@ -196,6 +203,12 @@ export type Command = LoadCommand
     type: "seek";
     id: number;
     time: number;
+}
+/** Whether to keep following an input that is still growing. */
+ | {
+    type: "follow";
+    id: number;
+    follow: boolean;
 }
 /**
  * Take the sound from somewhere else from here on: another of the service's
