@@ -1543,8 +1543,9 @@ impl MpegTsAvDemuxer {
 /// A player reads these out of a slice taken from anywhere in a file, so this
 /// reads the PES headers where they lie rather than following a PID: the slice
 /// may open mid-packet, and a program map it happens to miss would leave a
-/// PID-driven demuxer with nothing to report.
-fn walk_pts(data: &[u8], mut visit: impl FnMut(u64) -> ControlFlow<()>) {
+/// PID-driven demuxer with nothing to report. With `video_only`, the sound's
+/// PES headers are skipped.
+fn walk_pts(data: &[u8], video_only: bool, mut visit: impl FnMut(u64) -> ControlFlow<()>) {
     let Some(mut at) = sync_offset(data, 6) else {
         return;
     };
@@ -1555,7 +1556,7 @@ fn walk_pts(data: &[u8], mut visit: impl FnMut(u64) -> ControlFlow<()>) {
         if let Some(packet) = payload_at(data, at, at as u64) {
             if packet.payload_unit_start
                 && (is_pes_start(packet.data, ElementaryKind::Video)
-                    || is_pes_start(packet.data, ElementaryKind::Audio))
+                    || (!video_only && is_pes_start(packet.data, ElementaryKind::Audio)))
             {
                 if let Some(pts) = pes_pts(packet.data) {
                     if visit(pts).is_break() {
@@ -1575,7 +1576,7 @@ fn walk_pts(data: &[u8], mut visit: impl FnMut(u64) -> ControlFlow<()>) {
 /// where transcoding to find out costs seconds of video.
 pub fn first_pts(data: &[u8]) -> Option<u64> {
     let mut first = None;
-    walk_pts(data, |pts| {
+    walk_pts(data, false, |pts| {
         first = Some(pts);
         ControlFlow::Break(())
     });
@@ -1586,11 +1587,25 @@ pub fn first_pts(data: &[u8]) -> Option<u64> {
 /// Read from the end of a file, this is where the file ends.
 pub fn last_pts(data: &[u8]) -> Option<u64> {
     let mut last = None;
-    walk_pts(data, |pts| {
+    walk_pts(data, false, |pts| {
         last = Some(pts);
         ControlFlow::Continue(())
     });
     last
+}
+
+/// The latest video presentation timestamp in a slice, or `None` when it holds
+/// none. Unlike [`last_pts`], the sound does not decide it, so a length taken
+/// from it spans the pictures and nothing else. It is the largest, not the one
+/// that comes last in the bytes: a B picture is written after the picture it
+/// precedes in display order.
+pub fn last_video_pts(data: &[u8]) -> Option<u64> {
+    let mut latest = None;
+    walk_pts(data, true, |pts| {
+        latest = latest.max(Some(pts));
+        ControlFlow::Continue(())
+    });
+    latest
 }
 
 /// Extract the first ISO/IEC 13818-2 video stream advertised by PAT/PMT, from a

@@ -40,6 +40,7 @@ import {
   detach,
   firstTimestamp,
   lastTimestamp,
+  lastVideoTimestamp,
   loadWasm,
   Transcoder,
   type Fragment,
@@ -549,7 +550,7 @@ class Playback {
       );
       if (!tail || this.#command.id !== current) return;
       this.#totalBytes = tail.totalBytes;
-      this.#endTicks = lastTimestamp(tail.data);
+      this.#endTicks = this.#lastTicks(tail.data);
       mark(this.#command.id, "measured");
       this.#announceDuration();
     } catch {
@@ -587,7 +588,7 @@ class Playback {
       if (!tail || this.#command.id !== current) return;
       if (this.#totalBytes === null || tail.totalBytes > this.#totalBytes)
         this.#totalBytes = tail.totalBytes;
-      const end = lastTimestamp(tail.data);
+      const end = this.#lastTicks(tail.data);
       if (end === null || this.#origin === null) return;
       this.#endTicks = end;
       const duration = ticksSince(this.#origin, end) / TICKS_PER_SECOND;
@@ -632,6 +633,17 @@ class Playback {
         if (!this.#follow) last = true;
       }
     }
+  }
+
+  /**
+   * Where the input's timeline ends in the tail that was read. With
+   * `zeroAtFirstVideo` the sound does not count: the length is the pictures'
+   * span, and the last picture is what it ends on.
+   */
+  #lastTicks(data: Uint8Array): number | null {
+    return this.#command.zeroAtFirstVideo
+      ? lastVideoTimestamp(data)
+      : lastTimestamp(data);
   }
 
   /** Announce the length, once both ends of it are known. */
@@ -721,6 +733,7 @@ class Playback {
         this.#command.splitFieldSamples,
         this.#command.passthrough,
         this.#command.openGopRecovery,
+        this.#command.zeroAtFirstVideo,
       );
       converter.usePool(this.#pool);
       // A PID the program map has yet to name is remembered until it does, so
@@ -985,6 +998,16 @@ class Playback {
   }
 
   #postPrivate(fragment: Extract<Fragment, { kind: "private-stream" }>): void {
+    // Before the origin, ticksSince would place a PES about 26.5 hours after
+    // time zero, so one that is earlier than the origin is not sent. Only
+    // with `zeroAtFirstVideo`: otherwise the origin is ahead of everything.
+    if (
+      this.#command.zeroAtFirstVideo &&
+      fragment.pts !== null &&
+      this.#origin !== null &&
+      ticksSince(this.#origin, fragment.pts) > PTS_MODULUS / 2
+    )
+      return;
     const pts =
       fragment.pts === null || this.#origin === null
         ? null

@@ -8,6 +8,7 @@
 import init, {
   firstTimestamp as wasmFirstTimestamp,
   lastTimestamp as wasmLastTimestamp,
+  lastVideoTimestamp as wasmLastVideoTimestamp,
   Session,
   type AudioStream,
   type Fragment,
@@ -68,6 +69,14 @@ export function lastTimestamp(data: Uint8Array): number | null {
 }
 
 /**
+ * The last video presentation timestamp in a slice, in 90 kHz ticks, or null
+ * when it holds none. Unlike `lastTimestamp`, sound does not count.
+ */
+export function lastVideoTimestamp(data: Uint8Array): number | null {
+  return wasmLastVideoTimestamp(data) ?? null;
+}
+
+/**
  * The first presentation timestamp in a slice, in 90 kHz ticks, or null when
  * it holds none. This is what time it is at the byte the slice was read from.
  */
@@ -95,6 +104,10 @@ export class Transcoder {
    *
    * `passthrough` carries the MPEG-2 video into the MP4 as it stands rather
    * than converting it, for a browser whose decoder takes MPEG-2.
+   *
+   * `zeroAtFirstVideo` puts time zero on the first video picture's timestamp
+   * rather than ahead of the first video or sound. See
+   * `Mpeg2TsPlayerOptions.zeroAtFirstVideo`.
    */
   constructor(
     oversample: number | undefined,
@@ -105,6 +118,7 @@ export class Transcoder {
     passthrough = false,
     openGopRecovery:
       "idr" | "recovery-point" | "discard" | undefined = undefined,
+    zeroAtFirstVideo = false,
   ) {
     this.#session = new Session(
       oversample,
@@ -114,6 +128,7 @@ export class Transcoder {
       splitFieldSamples,
       passthrough,
       openGopRecovery,
+      zeroAtFirstVideo,
     );
   }
 

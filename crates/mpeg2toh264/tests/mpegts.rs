@@ -5,8 +5,8 @@ mod support;
 use std::collections::HashMap;
 
 use mpeg2toh264::{
-    extract_mpeg2_video_es, first_pts, is_mpeg_transport_stream, last_pts, transcode,
-    TranscodeOptions,
+    extract_mpeg2_video_es, first_pts, is_mpeg_transport_stream, last_pts, last_video_pts,
+    transcode, TranscodeOptions,
 };
 use support::{mux_programs, read_fixture, wrap_mpeg2_es_in_ts, FIXTURES};
 
@@ -174,6 +174,22 @@ fn reads_the_last_timestamp_out_of_a_tail() {
         None,
         "no transport stream, no answer"
     );
+}
+
+/// The picture's end is its latest timestamp, which a B picture written after
+/// the picture it precedes does not make the last one in the bytes. The sound
+/// is not counted at all.
+#[test]
+fn the_video_end_is_the_latest_picture_and_ignores_the_sound() {
+    let es = read_fixture("ibbp.m2v");
+    let mut continuity = HashMap::new();
+    let mut stream = wrap_mpeg2_es_in_ts(&es, Some(900_000), &mut continuity);
+    // A second picture PES that is written last but displays first.
+    stream.extend_from_slice(&wrap_mpeg2_es_in_ts(&es, Some(896_400), &mut continuity));
+
+    assert_eq!(last_pts(&stream), Some(896_400), "the last one written");
+    assert_eq!(last_video_pts(&stream), Some(900_000), "the latest picture");
+    assert_eq!(first_pts(&stream), Some(900_000));
 }
 
 /// A recording is not always of one programme: a broadcaster's sub-channel

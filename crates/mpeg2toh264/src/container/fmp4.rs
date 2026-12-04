@@ -295,6 +295,11 @@ pub struct Mpeg2VideoTimeline {
     /// IDR clone or the first picture -- so a caller that sets it asks for a
     /// random access point as well.
     pub hold_ticks: u32,
+    /// Ticks at the front of the leading display slots that lie before the
+    /// presentation's time zero, which the opening sample is shortened by. Set
+    /// by the caller that chose the zero; zero when the unit opens at or after
+    /// it. The pictures after those slots keep their times.
+    pub lead_clip: u32,
 }
 
 impl Mpeg2VideoTimeline {
@@ -652,6 +657,7 @@ pub(crate) fn timed_mpeg2_unit(
             split_field_samples: TranscodeOptions::default().split_field_samples,
             sample_aspect_ratio: sequence_sample_aspect_ratio(&first.sequence),
             hold_ticks: 0,
+            lead_clip: 0,
         },
         samples,
         sequence_header_len: sequence_header_len(data),
@@ -902,10 +908,13 @@ pub fn mpeg2_sample_timing(timeline: &Mpeg2VideoTimeline, lead_in: UnitLeadIn) -
         UnitLeadIn::None => 0,
         _ => timeline.hold_ticks,
     };
+    // The leading slots, less whatever lies before the time zero: a unit that
+    // opens before it shows nothing there, and the pictures after keep their
+    // times.
+    let lead = (first_presentation_time as u32 + hold).saturating_sub(timeline.lead_clip);
     match lead_in {
         UnitLeadIn::None => {}
         UnitLeadIn::IdrClone => {
-            let lead = first_presentation_time as u32 + hold;
             let opens_on_a_pair = timeline.split_field_samples && timeline.is_field_pair(0);
             if let (true, [first, second, ..]) = (opens_on_a_pair, durations.as_slice()) {
                 // The clone is the unit's third sample, because the pair it
@@ -934,7 +943,7 @@ pub fn mpeg2_sample_timing(timeline: &Mpeg2VideoTimeline, lead_in: UnitLeadIn) -
         // composition offsets already computed still land where they should.
         UnitLeadIn::FirstPicture => {
             if let Some(first) = durations.first_mut() {
-                *first += first_presentation_time as u32 + hold;
+                *first += lead;
             }
         }
     }
@@ -1759,15 +1768,23 @@ fn make_fragment(
     audio: Option<&AacConfig>,
     audio_track: Option<&Fmp4AudioSamples>,
 ) -> Result<Fmp4Fragment> {
-    // Decoding runs ahead of display by the reorder delay; a fragment at the
-    // very start of the timeline has nowhere to put it and simply displays that
-    // much later.
+    // Decoding runs ahead of display by the reorder delay. A fragment whose
+    // display starts closer to zero than that has no decode time to run ahead
+    // into, so its decode timeline starts at zero and its composition offsets
+    // are lowered by the part it could not cover. Display does not move; a
+    // negative offset is the price, and it only arises here, at the origin.
     let base_decode_time = presentation_start.saturating_sub(timing.reorder_delay as u64);
+    let short = (presentation_start - base_decode_time) as i64 - timing.reorder_delay;
+    let compositions: Vec<u32> = timing
+        .compositions
+        .iter()
+        .map(|&offset| (i64::from(offset) + short) as u32)
+        .collect();
     let media_segment = match audio_track {
         Some(track) => make_av_media_segment(
             &video,
             &timing.durations,
-            &timing.compositions,
+            &compositions,
             sync_samples,
             &track.samples,
             sequence_number,
@@ -1777,7 +1794,7 @@ fn make_fragment(
         None => make_media_segment(
             &video,
             &timing.durations,
-            &timing.compositions,
+            &compositions,
             sync_samples,
             sequence_number,
             base_decode_time,
@@ -1880,6 +1897,7 @@ mod tests {
             split_field_samples: split,
             sample_aspect_ratio: None,
             hold_ticks: 0,
+            lead_clip: 0,
         }
     }
 

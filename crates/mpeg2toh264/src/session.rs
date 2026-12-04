@@ -52,6 +52,15 @@ fn ticks_since(origin: i64, pts: i64) -> u64 {
     (pts - origin).rem_euclid(PTS_MODULUS) as u64
 }
 
+/// Whether an MPEG-2 video unit holds an I picture, which is what a decoder
+/// can start from. Picture headers are the start code `00 00 01 00` followed by
+/// a 10-bit temporal reference and then the 3-bit picture coding type, where
+/// `001` is I (Table 6-12).
+fn holds_intra_picture(data: &[u8]) -> bool {
+    data.windows(6)
+        .any(|header| header[..4] == [0, 0, 1, 0] && (header[5] >> 3) & 0x7 == 1)
+}
+
 /// Field metadata taking effect at one media time.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct VideoScan {
@@ -290,6 +299,24 @@ impl VideoPipeline {
     }
 }
 
+/// What presentation time zero stands for, when the caller has not handed the
+/// session an origin of its own. Set with [`Session::with_time_zero`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TimeZero {
+    /// One decode lead ahead of whichever of the opening video and the opening
+    /// sound comes first, so that the first fragment's decode timeline has room
+    /// in front of its display. Times are measured from there, which is the
+    /// timeline the fragments have always carried.
+    #[default]
+    Preroll,
+    /// The PES timestamp of the first video picture. A picture the opening
+    /// fragment displays at once starts at zero, so a player's clock reads the
+    /// source's own time. Sound that began before it is dropped up to that
+    /// point, and the decode lead of the opening fragment is paid from its
+    /// composition offsets rather than from time before zero.
+    FirstVideoPicture,
+}
+
 /// Streaming transcode of one transport stream.
 pub struct Session {
     demuxer: MpegTsAvDemuxer,
@@ -332,6 +359,10 @@ pub struct Session {
 
     /// PES timestamp of the first audio packet, in 90 kHz units.
     audio_start_pts: Option<u64>,
+    /// PES timestamp of the first video packet that carries one, in file
+    /// order. It is the time zero of [`TimeZero::FirstVideoPicture`], which is
+    /// known before any picture has been decoded.
+    first_video_pts: Option<u64>,
     /// Which elementary stream the sound is being read from, so that a
     /// programme moving it to another one is noticed.
     audio_pid: Option<u16>,
@@ -347,7 +378,11 @@ pub struct Session {
     /// The PES timestamp presentation time zero stands for. Supplied by a
     /// caller resuming mid-file, and worked out from the stream otherwise.
     timeline_origin: Option<i64>,
+    time_zero: TimeZero,
     timelines_aligned: bool,
+    /// Sound frames at the front of the track that begin before the origin,
+    /// which are dropped rather than placed. See [`Session::place_audio`].
+    audio_frames_before_origin: u64,
 
     /// Where the next unit's first display slot is expected, in the source's
     /// own timestamps. A unit that opens later than this has a hole in front of
@@ -496,6 +531,7 @@ impl Session {
             pending_packets: VecDeque::new(),
             phase: Phase::Feeding,
             audio_start_pts: None,
+            first_video_pts: None,
             audio_pid: None,
             audio_clock_start_pts: None,
             audio_clock_frames: 0,
@@ -503,7 +539,9 @@ impl Session {
             audio_realigning: false,
             audio_origin_ticks: 0,
             timeline_origin: origin_ticks.map(|ticks| ticks as i64),
+            time_zero: TimeZero::Preroll,
             timelines_aligned: false,
+            audio_frames_before_origin: 0,
             expected_pts: None,
             rff: RffState::default(),
         }
@@ -515,6 +553,16 @@ impl Session {
     pub fn origin_ticks(&self) -> Option<u64> {
         self.timeline_origin
             .map(|origin| origin.rem_euclid(PTS_MODULUS) as u64)
+    }
+
+    /// Choose what presentation time zero stands for. See [`TimeZero`].
+    ///
+    /// Only the opening fragment fixes the origin, so this has to be called
+    /// before any input is pushed. A session anchored to an origin it was given
+    /// keeps that origin whatever is chosen here.
+    pub fn with_time_zero(mut self, time_zero: TimeZero) -> Self {
+        self.time_zero = time_zero;
+        self
     }
 
     /// Feed the next slice of the transport stream, taking back whatever
@@ -679,6 +727,9 @@ impl Session {
         {
             match packet.kind {
                 ElementaryKind::Video => {
+                    if self.first_video_pts.is_none() {
+                        self.first_video_pts = packet.pts;
+                    }
                     if packet.damaged_previous_pes {
                         self.pending_gops
                             .extend(self.gops.take_complete_prefix_before_gap());
@@ -1037,6 +1088,21 @@ impl Session {
     /// that decides it happens after: what comes back is committed to, and the
     /// only thing left is to convert its video and package it.
     fn take_ready(&mut self, final_flush: bool) -> Result<Option<Ready>> {
+        // Only under TimeZero::FirstVideoPicture. The default origin comes from
+        // the first unit, so skipping units there would move it. Under that
+        // option a unit with no intra picture cannot be decoded at all, and the
+        // transcoder would emit nothing for it; placing the timeline on it would
+        // give the picture that follows a start it does not have. A pending unit
+        // is already whole, so this needs no unit after it.
+        while self.time_zero == TimeZero::FirstVideoPicture
+            && !self.timelines_aligned
+            && self
+                .pending_gops
+                .first()
+                .is_some_and(|gop| !holds_intra_picture(&gop.data))
+        {
+            self.pending_gops.remove(0);
+        }
         if !self.demuxer.has_aac_audio() {
             if self.pending_gops.is_empty() {
                 return Ok(None);
@@ -1073,7 +1139,15 @@ impl Session {
         // over is part of what the fragment spans and so of what it carries.
         self.hold_over_hole(&gop, &mut plan)?;
         let starts_at_idr = self.starts_at_idr();
-        self.align_timelines(&gop, &plan);
+        self.align_timelines(&gop, &mut plan);
+        // Frames the origin has already passed are not on the timeline, so they
+        // go before anything is counted. A few may still be on their way in.
+        let before = (self.audio_frames_before_origin as usize).min(self.pending_audio.len());
+        self.pending_audio.drain(..before);
+        self.audio_frames_before_origin -= before as u64;
+        if !final_flush && self.audio_frames_before_origin > 0 {
+            return Ok(None);
+        }
         let video_duration = mpeg2_fragment_duration(plan.timeline(), plan.lead_in(starts_at_idr));
         // Audio is measured from where the audio track itself starts, not
         // from where the video does.
@@ -1130,7 +1204,7 @@ impl Session {
     /// placed at their real distance from the origin, which for a session that
     /// picks its own is whichever track starts first, and for an anchored one
     /// is the timestamp the caller named.
-    fn align_timelines(&mut self, gop: &Mpeg2Gop, plan: &UnitPlan) {
+    fn align_timelines(&mut self, gop: &Mpeg2Gop, plan: &mut UnitPlan) {
         let timeline = plan.timeline();
         if self.timelines_aligned {
             return;
@@ -1154,10 +1228,21 @@ impl Session {
         let origin = match self.timeline_origin {
             Some(origin) => origin,
             None => {
-                let chosen = match self.audio_start_pts {
+                let chosen = match (self.time_zero, self.audio_start_pts) {
+                    // The origin is the video's own timestamp, so it does not
+                    // need the sound. The sound still has to be named before
+                    // the timelines are aligned, because it is placed from here.
+                    (TimeZero::FirstVideoPicture, None) if self.demuxer.has_aac_audio() => return,
+                    // The first video packet in the file, which need not be
+                    // decodable: a picture the transcoder cannot start from
+                    // still sits on the source's clock where the file begins.
+                    (TimeZero::FirstVideoPicture, _) => match self.first_video_pts {
+                        Some(pts) => pts as i64,
+                        None => return,
+                    },
                     // Leave room for the sequence's decode lead, including
                     // the three-field pictures soft telecine can carry.
-                    Some(audio_pts) => (video_start
+                    (TimeZero::Preroll, Some(audio_pts)) => (video_start
                         - timeline.decode_lead.max(timeline.sample_duration) as i64)
                         .min(audio_pts as i64),
                     // A stream with no audio track leaves the same room
@@ -1167,17 +1252,60 @@ impl Session {
                     // runs a frame into the one after it. One that has yet to
                     // name its audio waits, because the origin cannot be moved
                     // afterwards.
-                    None if self.demuxer.has_aac_audio() => return,
-                    None => video_start - timeline.decode_lead.max(timeline.sample_duration) as i64,
+                    (TimeZero::Preroll, None) if self.demuxer.has_aac_audio() => return,
+                    (TimeZero::Preroll, None) => {
+                        video_start - timeline.decode_lead.max(timeline.sample_duration) as i64
+                    }
                 };
                 self.timeline_origin = Some(chosen);
                 chosen
             }
         };
         self.timelines_aligned = true;
-        self.video_presentation_start = ticks_since(origin, video_start);
+        // A unit that opens before the zero -- an open group's leading pictures
+        // lie earlier than the first packet, and the transcoder cannot show
+        // them -- has its opening slots shortened to start at the zero. Left
+        // alone, the difference would be taken modulo the 33-bit clock and the
+        // whole unit would land some 26 hours later.
+        let clip = origin - video_start;
+        if clip > 0 {
+            plan.timeline_mut().lead_clip = clip as u32;
+        }
+        self.video_presentation_start = ticks_since(origin, video_start.max(origin));
         if let Some(audio_pts) = self.audio_start_pts {
+            self.place_audio(origin, audio_pts);
+        }
+    }
+
+    /// Put the sound's start on the timeline, from `origin`.
+    ///
+    /// Sound that begins after the origin is placed as it always was. Sound
+    /// that begins before it is not placed at all: the frames up to the origin
+    /// are dropped, so the first one kept starts at or after it. A gap longer
+    /// than [`MAX_HELD_TICKS`] is taken for a stray timestamp rather than sound
+    /// that began early, because one would otherwise drop seconds of the track
+    /// to bring it to the picture.
+    fn place_audio(&mut self, origin: i64, audio_pts: u64) {
+        let behind = origin - audio_pts as i64;
+        let rate = self
+            .audio_config
+            .as_ref()
+            .map_or(0, |config| config.sample_rate);
+        if behind <= 0 {
             self.audio_origin_ticks = ticks_since(origin, audio_pts as i64);
+        } else if behind > MAX_HELD_TICKS || rate == 0 {
+            self.audio_origin_ticks = 0;
+        } else {
+            // An access unit is 1024 samples, so `frames` of them span
+            // `frames * 1024 * 90000 / rate` ticks. Working in whole units
+            // until the division keeps each frame's start exact.
+            let unit = u128::from(AAC_FRAME_SAMPLES) * u128::from(TIMESCALE);
+            let rate = u128::from(rate);
+            let behind = behind as u128;
+            let frames = (behind * rate).div_ceil(unit);
+            let first_kept = u128::from(audio_pts) + (frames * unit).div_ceil(rate);
+            self.audio_frames_before_origin = frames as u64;
+            self.audio_origin_ticks = (first_kept as i64 - origin) as u64;
         }
     }
 
@@ -1201,12 +1329,12 @@ impl Session {
         let Ready {
             gop,
             audio: audio_frames,
-            plan,
+            mut plan,
             starts_at_idr,
         } = ready;
         let gop = &gop;
         // Aligning can still move the origin, so read the start after it.
-        self.align_timelines(gop, &plan);
+        self.align_timelines(gop, &mut plan);
         let start = self.video_presentation_start as f64 / TIMESCALE as f64;
         let first_time = plan.timeline().first_presentation_time();
         let mut scans: Vec<VideoScan> = (0..plan.timeline().presentation_indices.len())
@@ -1258,8 +1386,12 @@ impl Session {
         // and the source cannot creep apart. The hold at the front covered the
         // hole in front of this unit and is not part of what it spans.
         let hold = plan.timeline().hold_ticks as u64;
+        // A clipped lead is not in the fragment, but the source time it
+        // covered is part of what this unit spans.
+        let clip = plan.timeline().lead_clip as u64;
         if let Some(start) = Self::unit_start_pts(gop, &plan) {
-            self.expected_pts = Some(start + fragment.duration.saturating_sub(hold) as i64);
+            self.expected_pts =
+                Some(start + fragment.duration.saturating_sub(hold).saturating_add(clip) as i64);
         }
         self.rff = plan.timed().after;
         self.audio_frames_emitted += audio_frames.len() as u64;
@@ -1334,6 +1466,7 @@ impl Session {
                     )?;
                     redrawn.unit.timeline.split_field_samples = timeline.split_field_samples;
                     redrawn.unit.timeline.hold_ticks = timeline.hold_ticks;
+                    redrawn.unit.timeline.lead_clip = timeline.lead_clip;
                     Some(redrawn)
                 } else {
                     None

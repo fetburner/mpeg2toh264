@@ -8,7 +8,7 @@
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use mpeg2toh264::job::PictureOutput;
 use mpeg2toh264::{
-    AudioGain, DualMono, Fragment, OpenGopRecovery, Progress, TranscodeOptions, VideoMode,
+    AudioGain, DualMono, Fragment, OpenGopRecovery, Progress, TimeZero, TranscodeOptions, VideoMode,
 };
 use wasm_bindgen::prelude::*;
 
@@ -155,6 +155,12 @@ impl Session {
     /// what makes a stream starting mid-file appendable at the time it really
     /// holds. Pass the `originTicks` an earlier session reported.
     ///
+    /// `zeroAtFirstVideo` puts time zero on the PES timestamp of the first
+    /// video picture, so the picture a viewer sees first is at zero, and sound
+    /// that began before it is dropped up to that point. `undefined` and
+    /// `false` keep the timeline ahead of the first video or sound. It has no
+    /// effect when `originTicks` is given.
+    ///
     /// `serviceId` takes one named service out of a transport stream that
     /// carries several. `undefined` takes the first that turns up with a
     /// picture in it. See `serviceIds` for what a recording is offering.
@@ -179,6 +185,7 @@ impl Session {
         split_field_samples: Option<bool>,
         passthrough: Option<bool>,
         open_gop_recovery: Option<String>,
+        zero_at_first_video: Option<bool>,
     ) -> Result<Session, JsError> {
         let defaults = TranscodeOptions::default();
         let oversample = oversample.unwrap_or(defaults.oversample);
@@ -206,6 +213,11 @@ impl Session {
                 ))
             }
         };
+        let time_zero = if zero_at_first_video.unwrap_or(false) {
+            TimeZero::FirstVideoPicture
+        } else {
+            TimeZero::Preroll
+        };
         Ok(Self {
             inner: mpeg2toh264::Session::for_service(
                 TranscodeOptions {
@@ -222,7 +234,8 @@ impl Session {
                 },
                 origin,
                 service_id,
-            ),
+            )
+            .with_time_zero(time_zero),
         })
     }
 
@@ -448,6 +461,15 @@ impl Default for PictureEncoder {
 #[wasm_bindgen(js_name = lastTimestamp)]
 pub fn last_timestamp(data: &[u8]) -> Option<f64> {
     mpeg2toh264::last_pts(data).map(|ticks| ticks as f64)
+}
+
+/// The last video presentation timestamp in a slice of transport stream, in 90
+/// kHz units, or `undefined` when it carries none. The same as
+/// `lastTimestamp` except that the sound is not counted: see
+/// `mpeg2toh264::last_video_pts`.
+#[wasm_bindgen(js_name = lastVideoTimestamp)]
+pub fn last_video_timestamp(data: &[u8]) -> Option<f64> {
+    mpeg2toh264::last_video_pts(data).map(|ticks| ticks as f64)
 }
 
 /// The first presentation timestamp in a slice of transport stream, in 90 kHz
