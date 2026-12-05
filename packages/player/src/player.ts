@@ -343,6 +343,17 @@ export class Mpeg2TsPlayer extends EventTarget {
     null;
   /** How long the input is, when it turned out to be one that can be seeked. */
   #duration: number | null = null;
+  /**
+   * Whether the worker was asked to read again and no media of that read has
+   * reached the buffer yet. Until then, what `video.buffered` shows is the
+   * media the read is about to throw away.
+   */
+  #rereading = false;
+  /**
+   * Whether the seek behind that read landed in the media it throws away, and
+   * so has to be made again once the read's own media is in. See #onFirstMedia.
+   */
+  #seekAgain = false;
   /** Source video properties indexed by presentation time. */
   #videoTimeline: VideoState[] = [];
   /** What sound the programme last said it was carrying. See `AudioTracks`. */
@@ -775,8 +786,7 @@ export class Mpeg2TsPlayer extends EventTarget {
         this.#mark(notification.name, notification.at);
         break;
       case "seek":
-        if (this.video.currentTime < notification.time)
-          this.video.currentTime = notification.time;
+        this.#onFirstMedia(notification.time);
         break;
       case "progress":
         this.#emit("progress", {
@@ -850,9 +860,7 @@ export class Mpeg2TsPlayer extends EventTarget {
         this.#options.maxAheadSeconds ?? DEFAULT_MAX_AHEAD_SECONDS,
       keepBehindSeconds:
         this.#options.keepBehindSeconds ?? DEFAULT_KEEP_BEHIND_SECONDS,
-      seek: (time) => {
-        if (this.video.currentTime < time) this.video.currentTime = time;
-      },
+      seek: (time) => this.#onFirstMedia(time),
       onMark: (name) => this.#mark(name, now()),
       onReadyChange: (ready) => this.#report(id, { type: "flow", id, ready }),
       onBlocked: (blocked) => {
@@ -927,12 +935,19 @@ export class Mpeg2TsPlayer extends EventTarget {
    * including the correction #startAtMedia asks for, so those go no further.
    * What is left is a real seek: the worker throws the buffer away and reads
    * the input again from where the viewer asked to be.
+   *
+   * While an earlier read has put nothing in the buffer yet, a seek inside a
+   * buffered range is a real seek too: that range is about to be thrown away,
+   * and nothing would bring the media back.
    */
   #onSeeking = (): void => {
     if (this.#duration === null) return;
     if (this.#state === "idle" || this.#state === "error") return;
     const time = this.video.currentTime;
-    if (this.#isBuffered(time)) return;
+    const buffered = this.#isBuffered(time);
+    if (buffered && !this.#rereading) return;
+    this.#rereading = true;
+    this.#seekAgain = buffered;
     this.#setState("seeking");
     this.#clearVideoTimeline();
     // A load that had run to the end stopped reporting the playhead, and the
@@ -944,6 +959,28 @@ export class Mpeg2TsPlayer extends EventTarget {
       time,
     } satisfies Command);
   };
+
+  /**
+   * Take the first media of a read, which starts at `time`: from here the
+   * buffer is the read's own.
+   *
+   * A playhead before the media moves to where it begins; see
+   * MseSink#startAtMedia. A seek that landed in the media the read threw away
+   * is made again. Chrome 158 leaves a seek whose media was removed midway in
+   * `seeking`, even once the same media is appended again, while a new seek to
+   * the same time completes (measured by smoke/seek-during-seek.mjs in
+   * Rokuban). Only once the time is buffered: otherwise #onSeeking would read
+   * again.
+   */
+  #onFirstMedia(time: number): void {
+    this.#rereading = false;
+    const seekAgain = this.#seekAgain;
+    this.#seekAgain = false;
+    const currentTime = this.video.currentTime;
+    if (currentTime < time) this.video.currentTime = time;
+    else if (seekAgain && this.video.seeking && this.#isBuffered(currentTime))
+      this.video.currentTime = currentTime;
+  }
 
   #onTimedEvent = (event: Event): void => {
     if (this.#state === "idle") return;
@@ -1052,6 +1089,8 @@ export class Mpeg2TsPlayer extends EventTarget {
 
   #teardown(): void {
     this.#stopPlayhead();
+    this.#rereading = false;
+    this.#seekAgain = false;
     this.#deinterlacer?.encodedVideo?.reset();
     this.#clearVideoTimeline();
     this.#sink?.close();
