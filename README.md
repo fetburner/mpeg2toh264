@@ -168,6 +168,8 @@ npm run web:dev
 
 The demo uses <https://github.com/monyone/aribb24.js> to display captions and superimposed text.
 
+The player keeps the selected service's caption and superimpose PES out of the fMP4 and reports them as `private_stream_1` (stream_id `0xbd`) and `private_stream_2` (`0xbf`) events. A `private_stream_2` PES has no PTS of its own, so its `pts` is the latest audio PTS of the same service, or the latest video PTS when the service has no audio stream. It is null until that PTS is available.
+
 ## Repository layout
 
 ```text
@@ -352,6 +354,8 @@ npm run web:dev
 ```
 
 デモでは <https://github.com/monyone/aribb24.js> を使って字幕と文字スーパーを表示しています。
+
+プレイヤーは選択したサービスの字幕と文字スーパーのPESをfMP4に入れず、`private_stream_1`(stream_id `0xbd`)と`private_stream_2`(`0xbf`)のイベントで通知します。`private_stream_2`のPESは自身のPTSを持たないため、`pts`には同じサービスの直前の音声のPTSを補います。サービスに音声がなければ、直前の映像のPTSを補います。補うPTSがまだなければ`null`になります。
 
 ## 構成
 
