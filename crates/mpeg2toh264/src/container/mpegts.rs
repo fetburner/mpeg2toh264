@@ -10,6 +10,9 @@ const SYNC_BYTE: u8 = 0x47;
 const STREAM_TYPE_MPEG2_VIDEO: u8 = 0x02;
 const STREAM_TYPE_AAC_ADTS: u8 = 0x0f;
 const MIN_SYNC_COUNT: usize = 6;
+/// The PES timestamp field is 33 bits, so the clock it counts wraps after this
+/// many ticks.
+const PTS_CLOCK: u64 = 1 << 33;
 
 /// The body of the first descriptor carrying this tag, without its own two
 /// bytes of tag and length.
@@ -1599,13 +1602,35 @@ pub fn last_pts(data: &[u8]) -> Option<u64> {
 /// from it spans the pictures and nothing else. It is the largest, not the one
 /// that comes last in the bytes: a B picture is written after the picture it
 /// precedes in display order.
+///
+/// Latest is taken on the 33-bit clock, which wraps every 26.5 hours (clause
+/// 2.4.3.7), so a slice that spans the wrap ends on smaller timestamps than it
+/// opens on. Each timestamp is measured from the first video one in the slice,
+/// as a signed distance of less than half the clock either way, and the
+/// greatest distance wins. The first one is the reference rather than the
+/// latest so far, so the answer does not depend on the order the pictures are
+/// written in: a B picture written after the picture it precedes reads as a
+/// little before the first, not as 26 hours after it. This is well defined
+/// only for a slice that spans less than half the clock, about 13 hours of
+/// presentation.
 pub fn last_video_pts(data: &[u8]) -> Option<u64> {
-    let mut latest = None;
+    let mut first = None;
+    // The latest so far, as its distance from the first and its timestamp.
+    let mut latest: Option<(i64, u64)> = None;
     walk_pts(data, true, |pts| {
-        latest = latest.max(Some(pts));
+        let first = *first.get_or_insert(pts);
+        let ahead = (pts + PTS_CLOCK - first) % PTS_CLOCK;
+        let ahead = if ahead > PTS_CLOCK / 2 {
+            ahead as i64 - PTS_CLOCK as i64
+        } else {
+            ahead as i64
+        };
+        if latest.is_none_or(|(best, _)| ahead > best) {
+            latest = Some((ahead, pts));
+        }
         ControlFlow::Continue(())
     });
-    latest
+    latest.map(|(_, pts)| pts)
 }
 
 /// Extract the first ISO/IEC 13818-2 video stream advertised by PAT/PMT, from a

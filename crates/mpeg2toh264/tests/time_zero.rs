@@ -27,9 +27,19 @@ const SOUND_LEAD: u64 = 45_000;
 /// Access units in one copy of the sound, which covers the copy's pictures.
 const AUDIO_FRAMES_PER_COPY: usize = 28;
 
+/// The PES timestamp field is 33 bits wide.
+const PTS_CLOCK: u64 = 1 << 33;
+
 /// A stream whose sound starts before its picture, with the program map
 /// repeated per copy so a session can open anywhere.
 fn leading_sound_stream(copies: usize) -> Vec<u8> {
+    leading_sound_stream_from(VIDEO_START, copies)
+}
+
+/// [`leading_sound_stream`] with the first picture at `video_start` on the
+/// 33-bit clock. The timestamps wrap with it, so a stream can open just before
+/// or just after the clock comes round to zero.
+fn leading_sound_stream_from(video_start: u64, copies: usize) -> Vec<u8> {
     let video = read_fixture("ibbp.m2v");
     let audio = adts_stream(AUDIO_FRAMES_PER_COPY, 3, 2);
     let streams = [
@@ -44,13 +54,13 @@ fn leading_sound_stream(copies: usize) -> Vec<u8> {
                 pid: VIDEO_PID,
                 stream_id: 0xe0,
                 payload: &video,
-                pts: Some(VIDEO_START + copy * GOP_TICKS),
+                pts: Some((video_start + copy * GOP_TICKS) % PTS_CLOCK),
             },
             PesUnit {
                 pid: AUDIO_PID,
                 stream_id: 0xc0,
                 payload: &audio,
-                pts: Some(VIDEO_START - SOUND_LEAD + copy * GOP_TICKS),
+                pts: Some((video_start + PTS_CLOCK - SOUND_LEAD + copy * GOP_TICKS) % PTS_CLOCK),
             },
         ];
         out.extend_from_slice(&mux_transport_stream(&streams, &units, &mut continuity));
@@ -462,4 +472,76 @@ fn an_open_gop_that_opens_the_file_shows_nothing_before_zero() {
             "the spacing changed at {pair:?}"
         );
     }
+}
+
+/// The sound's track in the first fragment, if it has one: its base decode
+/// time in samples, and the size of its first access unit (see `adts_stream`).
+fn first_sound(fragments: &[Fragment]) -> Option<(u64, u32)> {
+    let audio = tracks(child_media(fragments))
+        .into_iter()
+        .find(|t| t.id == 2)?;
+    Some((audio.base, audio.samples[0].size))
+}
+
+/// A seek reopens the file with the origin the first session fixed. When the
+/// 33-bit clock wrapped between that origin and the seek target, the stream
+/// there carries small timestamps that are still after the origin, and the
+/// pictures and the sound have to land that far after it.
+#[test]
+fn a_session_anchored_before_the_wrap_places_what_comes_after_it() {
+    // The origin is 10 s before the wrap, and the stream opens 10 s after it
+    // (`VIDEO_START`) with the sound half a second ahead of the picture.
+    let origin = PTS_CLOCK - 900_000;
+    let stream = leading_sound_stream(3);
+    let mut session = Session::for_service(TranscodeOptions::default(), Some(origin), None)
+        .with_time_zero(TimeZero::FirstVideoPicture);
+    let mut fragments = Vec::new();
+    for chunk in stream.chunks(64 * 1024) {
+        fragments.extend(session.push(chunk).expect("push succeeds"));
+    }
+    fragments.extend(session.finish().expect("finish succeeds"));
+
+    assert_eq!(
+        media_starts(&fragments)[0],
+        20.0,
+        "the first fragment starts 20 s after the origin"
+    );
+    let shown = video_presentations(&fragments);
+    // A one-tick clone opens the unit, so the first picture is a tick late.
+    assert!(
+        (1_800_000..=1_800_001).contains(&shown[0]),
+        "the first picture is shown at {} ticks, expected 1800000",
+        shown[0]
+    );
+    // The sound begins 19.5 s after the origin, which is 936000 samples at
+    // 48 kHz. It is placed there, not at zero, and none of it is dropped as if
+    // it had begun before the origin: the first frame is kept, and its size
+    // says which frame it is.
+    assert_eq!(
+        first_sound(&fragments),
+        Some((936_000, 32)),
+        "the first fragment's sound starts half a second before its picture"
+    );
+}
+
+/// The first session of a recording fixes the origin on the first picture. When
+/// the sound begins before the clock wraps and the picture after it, the sound
+/// is the earlier of the two, so the frames up to the origin go and the first
+/// one kept starts within a frame of it.
+#[test]
+fn sound_that_began_before_the_wrap_is_cut_at_an_origin_after_it() {
+    // The picture is a quarter of a second after the wrap, and the sound half a
+    // second before the picture, which is a quarter of a second before it.
+    let stream = leading_sound_stream_from(SOUND_LEAD / 2, 3);
+    let fragments = run(&stream, TimeZero::FirstVideoPicture);
+
+    // The arithmetic of
+    // `sound_that_began_before_the_origin_starts_at_the_first_frame_after_it`:
+    // 500 ms of lead is 23.4 frames, so the first 24 go and the 25th starts
+    // 1080 ticks after the origin, which is 576 samples.
+    assert_eq!(
+        first_sound(&fragments),
+        Some((576, 32 + 24 % 17)),
+        "the first kept frame is frame 24, starting within a frame of zero"
+    );
 }

@@ -52,6 +52,19 @@ fn ticks_since(origin: i64, pts: i64) -> u64 {
     (pts - origin).rem_euclid(PTS_MODULUS) as u64
 }
 
+/// Ticks from `origin` to `pts` as a signed distance across the wrap: negative
+/// when `pts` lies up to half the clock before `origin`. Comparing the two
+/// with `-` or `max` instead would put a timestamp after the wrap about 26
+/// hours before an origin that lies before it.
+fn signed_ticks_since(origin: i64, pts: i64) -> i64 {
+    let ahead = (pts - origin).rem_euclid(PTS_MODULUS);
+    if ahead > PTS_MODULUS / 2 {
+        ahead - PTS_MODULUS
+    } else {
+        ahead
+    }
+}
+
 /// Whether an MPEG-2 video unit holds an I picture, which is what a decoder
 /// can start from. Picture headers are the start code `00 00 01 00` followed by
 /// a 10-bit temporal reference and then the 3-bit picture coding type, where
@@ -1266,12 +1279,15 @@ impl Session {
         // lie earlier than the first packet, and the transcoder cannot show
         // them -- has its opening slots shortened to start at the zero. Left
         // alone, the difference would be taken modulo the 33-bit clock and the
-        // whole unit would land some 26 hours later.
-        let clip = origin - video_start;
-        if clip > 0 {
-            plan.timeline_mut().lead_clip = clip as u32;
+        // whole unit would land some 26 hours later. The origin may also lie
+        // across the wrap from the unit: a seek reopens the file with the
+        // origin the first session fixed, so the distance is signed, and a
+        // unit after the wrap is after an origin before it.
+        let ahead = signed_ticks_since(origin, video_start);
+        if ahead < 0 {
+            plan.timeline_mut().lead_clip = (-ahead) as u32;
         }
-        self.video_presentation_start = ticks_since(origin, video_start.max(origin));
+        self.video_presentation_start = ahead.max(0) as u64;
         if let Some(audio_pts) = self.audio_start_pts {
             self.place_audio(origin, audio_pts);
         }
@@ -1284,9 +1300,10 @@ impl Session {
     /// are dropped, so the first one kept starts at or after it. A gap longer
     /// than [`MAX_HELD_TICKS`] is taken for a stray timestamp rather than sound
     /// that began early, because one would otherwise drop seconds of the track
-    /// to bring it to the picture.
+    /// to bring it to the picture. Whether the sound began before the origin is
+    /// read across the 33-bit wrap, so the two may lie either side of it.
     fn place_audio(&mut self, origin: i64, audio_pts: u64) {
-        let behind = origin - audio_pts as i64;
+        let behind = -signed_ticks_since(origin, audio_pts as i64);
         let rate = self
             .audio_config
             .as_ref()
@@ -1303,9 +1320,13 @@ impl Session {
             let rate = u128::from(rate);
             let behind = behind as u128;
             let frames = (behind * rate).div_ceil(unit);
-            let first_kept = u128::from(audio_pts) + (frames * unit).div_ceil(rate);
+            // The first frame kept starts `frames` frames after the sound's
+            // own start, which is `behind` before the origin. Taken from that
+            // distance rather than from the two timestamps, which may lie
+            // either side of the wrap.
+            let span = (frames * unit).div_ceil(rate);
             self.audio_frames_before_origin = frames as u64;
-            self.audio_origin_ticks = (first_kept as i64 - origin) as u64;
+            self.audio_origin_ticks = (span - behind) as u64;
         }
     }
 

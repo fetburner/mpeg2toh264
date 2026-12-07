@@ -192,6 +192,32 @@ fn the_video_end_is_the_latest_picture_and_ignores_the_sound() {
     assert_eq!(first_pts(&stream), Some(900_000));
 }
 
+/// The timestamp field is 33 bits, so a slice that spans the wrap opens on
+/// large values and ends on small ones, and the latest picture is a small one.
+/// A picture written after another that displays before it, as a B picture
+/// does, does not take its place, whichever side of the wrap it is on.
+#[test]
+fn the_video_end_is_after_the_wrap_when_the_slice_spans_it() {
+    let es = read_fixture("ibbp.m2v");
+    let mut continuity = HashMap::new();
+    // A second before the clock wraps, then a picture that displays 3600 ticks
+    // before that one, then a second after the wrap, then a picture that
+    // displays 3600 ticks before that one.
+    let before_wrap = (1u64 << 33) - 90_000;
+    let mut stream = wrap_mpeg2_es_in_ts(&es, Some(before_wrap), &mut continuity);
+    for pts in [before_wrap - 3_600, 90_000, 86_400] {
+        stream.extend_from_slice(&wrap_mpeg2_es_in_ts(&es, Some(pts), &mut continuity));
+    }
+
+    assert_eq!(last_pts(&stream), Some(86_400), "the last one written");
+    assert_eq!(last_video_pts(&stream), Some(90_000), "the latest picture");
+    assert_eq!(
+        last_video_pts(&stream[..stream.len() / 2]),
+        Some(before_wrap),
+        "the latest picture of a slice that ends before the wrap"
+    );
+}
+
 /// A recording is not always of one programme: a broadcaster's sub-channel
 /// rides in the same transport stream with its own picture and its own sound.
 /// Taking a stream from each would put one programme's picture against the
