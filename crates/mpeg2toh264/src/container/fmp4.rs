@@ -1092,6 +1092,129 @@ fn identity_matrix(buf: &mut Buf) {
 
 /// The initialization segment for a presentation, and the MIME type to open a
 /// `SourceBuffer` with.
+/// The `mvhd`, where `next_track` is past every track the movie declares.
+fn make_movie_header(next_track: u32) -> Vec<u8> {
+    let mut body = Buf::new();
+    body.u32(0).u32(0).u32(TIMESCALE).u32(0);
+    body.u32(0x0001_0000).u16(0x0100).u16(0).zeros(8);
+    identity_matrix(&mut body);
+    body.zeros(24).u32(next_track);
+    full_box("mvhd", 0, 0, &body.into_vec())
+}
+
+/// The `trak` and the `trex` of the sound.
+fn make_sound_track(audio: &AacConfig) -> (Vec<u8>, Vec<u8>) {
+    let url = full_box("url ", 0, 1, &[]);
+    let dref = {
+        let mut body = Buf::new();
+        body.u32(1).bytes(&url);
+        full_box("dref", 0, 0, &body.into_vec())
+    };
+    let dinf = boxed("dinf", &dref);
+    let mut empty_count = Buf::new();
+    empty_count.u32(0);
+    let mut empty_pair = Buf::new();
+    empty_pair.u32(0).u32(0);
+    let audio_tkhd = {
+        let mut body = Buf::new();
+        body.u32(0).u32(0).u32(2).u32(0).u32(0).zeros(8);
+        // Full volume, and no width or height: this track has no picture.
+        body.u16(0).u16(0).u16(0x0100).u16(0);
+        identity_matrix(&mut body);
+        body.u32(0).u32(0);
+        full_box("tkhd", 0, 7, &body.into_vec())
+    };
+    let audio_mdhd = {
+        let mut body = Buf::new();
+        body.u32(0)
+            .u32(0)
+            .u32(audio.sample_rate)
+            .u32(0)
+            .u16(0x55c4)
+            .u16(0);
+        full_box("mdhd", 0, 0, &body.into_vec())
+    };
+    let audio_hdlr = {
+        let mut body = Buf::new();
+        body.u32(0).ascii("soun").zeros(12).ascii("SoundHandler\0");
+        full_box("hdlr", 0, 0, &body.into_vec())
+    };
+    let smhd = {
+        let mut body = Buf::new();
+        body.u16(0).u16(0);
+        full_box("smhd", 0, 0, &body.into_vec())
+    };
+    let mp4a = {
+        let mut body = Buf::new();
+        body.zeros(6).u16(1).zeros(8);
+        body.u16(audio.channel_count as u16).u16(16);
+        body.u16(0)
+            .u16(0)
+            .u32(fixed16_16(audio.sample_rate))
+            .bytes(&make_esds(
+                2,
+                OTI_MPEG4_AUDIO,
+                STREAM_TYPE_AUDIO,
+                &audio.audio_specific_config,
+            ));
+        boxed("mp4a", &body.into_vec())
+    };
+    let audio_stsd = {
+        let mut body = Buf::new();
+        body.u32(1).bytes(&mp4a);
+        full_box("stsd", 0, 0, &body.into_vec())
+    };
+    let audio_stbl = boxed(
+        "stbl",
+        &concat(&[
+            &audio_stsd,
+            &full_box("stts", 0, 0, &empty_count.0),
+            &full_box("stsc", 0, 0, &empty_count.0),
+            &full_box("stsz", 0, 0, &empty_pair.0),
+            &full_box("stco", 0, 0, &empty_count.0),
+        ]),
+    );
+    let audio_minf = boxed("minf", &concat(&[&smhd, &dinf, &audio_stbl]));
+    let audio_mdia = boxed("mdia", &concat(&[&audio_mdhd, &audio_hdlr, &audio_minf]));
+    let mut trex_body = Buf::new();
+    trex_body.u32(2).u32(1).u32(0).u32(0).u32(0);
+    (
+        boxed("trak", &concat(&[&audio_tkhd, &audio_mdia])),
+        full_box("trex", 0, 0, &trex_body.into_vec()),
+    )
+}
+
+/// An initialization segment for the sound on its own, for a `SourceBuffer`
+/// with nothing else in it, and the MIME type to open one with.
+pub(crate) fn make_sound_init_segment(audio: &AacConfig) -> (Vec<u8>, String) {
+    let ftyp = {
+        let mut body = Buf::new();
+        body.ascii("isom").u32(0x200).ascii("isomiso6mp41");
+        boxed("ftyp", &body.into_vec())
+    };
+    let mvhd = make_movie_header(3);
+    let (trak, trex) = make_sound_track(audio);
+    let moov = boxed("moov", &concat(&[&mvhd, &trak, &boxed("mvex", &trex)]));
+    (
+        concat(&[&ftyp, &moov]),
+        "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+    )
+}
+
+/// The media segment that goes with it.
+pub(crate) fn make_sound_media_segment(track: &Fmp4AudioSamples, sequence_number: u32) -> Vec<u8> {
+    make_av_media_segment(
+        &VideoPayload::avc(Vec::new(), &[]),
+        &[],
+        &[],
+        &[],
+        &track.samples,
+        sequence_number,
+        0,
+        track.base_decode_time,
+    )
+}
+
 fn make_init_segment(
     video: VideoCodec<'_>,
     width: u32,
@@ -1105,15 +1228,7 @@ fn make_init_segment(
         body.ascii("isom").u32(0x200).ascii("isomiso6mp41avc1");
         boxed("ftyp", &body.into_vec())
     };
-    let mvhd = {
-        let mut body = Buf::new();
-        body.u32(0).u32(0).u32(TIMESCALE).u32(0);
-        body.u32(0x0001_0000).u16(0x0100).u16(0).zeros(8);
-        identity_matrix(&mut body);
-        // next_track_ID, past every track this movie declares.
-        body.zeros(24).u32(if audio.is_some() { 3 } else { 2 });
-        full_box("mvhd", 0, 0, &body.into_vec())
-    };
+    let mvhd = make_movie_header(if audio.is_some() { 3 } else { 2 });
     let tkhd = {
         let mut body = Buf::new();
         body.u32(0).u32(0).u32(1).u32(0).u32(0).zeros(8);
@@ -1192,75 +1307,7 @@ fn make_init_segment(
 
     let (audio_trak, audio_trex) = match audio {
         None => (Vec::new(), Vec::new()),
-        Some(audio) => {
-            let audio_tkhd = {
-                let mut body = Buf::new();
-                body.u32(0).u32(0).u32(2).u32(0).u32(0).zeros(8);
-                // Full volume, and no width or height: this track has no picture.
-                body.u16(0).u16(0).u16(0x0100).u16(0);
-                identity_matrix(&mut body);
-                body.u32(0).u32(0);
-                full_box("tkhd", 0, 7, &body.into_vec())
-            };
-            let audio_mdhd = {
-                let mut body = Buf::new();
-                body.u32(0)
-                    .u32(0)
-                    .u32(audio.sample_rate)
-                    .u32(0)
-                    .u16(0x55c4)
-                    .u16(0);
-                full_box("mdhd", 0, 0, &body.into_vec())
-            };
-            let audio_hdlr = {
-                let mut body = Buf::new();
-                body.u32(0).ascii("soun").zeros(12).ascii("SoundHandler\0");
-                full_box("hdlr", 0, 0, &body.into_vec())
-            };
-            let smhd = {
-                let mut body = Buf::new();
-                body.u16(0).u16(0);
-                full_box("smhd", 0, 0, &body.into_vec())
-            };
-            let mp4a = {
-                let mut body = Buf::new();
-                body.zeros(6).u16(1).zeros(8);
-                body.u16(audio.channel_count as u16).u16(16);
-                body.u16(0)
-                    .u16(0)
-                    .u32(fixed16_16(audio.sample_rate))
-                    .bytes(&make_esds(
-                        2,
-                        OTI_MPEG4_AUDIO,
-                        STREAM_TYPE_AUDIO,
-                        &audio.audio_specific_config,
-                    ));
-                boxed("mp4a", &body.into_vec())
-            };
-            let audio_stsd = {
-                let mut body = Buf::new();
-                body.u32(1).bytes(&mp4a);
-                full_box("stsd", 0, 0, &body.into_vec())
-            };
-            let audio_stbl = boxed(
-                "stbl",
-                &concat(&[
-                    &audio_stsd,
-                    &full_box("stts", 0, 0, &empty_count.0),
-                    &full_box("stsc", 0, 0, &empty_count.0),
-                    &full_box("stsz", 0, 0, &empty_pair.0),
-                    &full_box("stco", 0, 0, &empty_count.0),
-                ]),
-            );
-            let audio_minf = boxed("minf", &concat(&[&smhd, &dinf, &audio_stbl]));
-            let audio_mdia = boxed("mdia", &concat(&[&audio_mdhd, &audio_hdlr, &audio_minf]));
-            let mut trex_body = Buf::new();
-            trex_body.u32(2).u32(1).u32(0).u32(0).u32(0);
-            (
-                boxed("trak", &concat(&[&audio_tkhd, &audio_mdia])),
-                full_box("trex", 0, 0, &trex_body.into_vec()),
-            )
-        }
+        Some(audio) => make_sound_track(audio),
     };
 
     let mvex = boxed("mvex", &concat(&[&trex, &audio_trex]));

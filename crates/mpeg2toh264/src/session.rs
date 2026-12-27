@@ -7,15 +7,16 @@
 //! arithmetic is the part most easily got wrong and it belongs next to the code
 //! it constrains.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::container::adts::{
-    aac_frame_count_through_video_time, silent_frame, AacConfig, AacFrame, AdtsStream, AudioGain,
-    DualMono, AAC_FRAME_SAMPLES,
+    aac_frame_count_through_video_time, silent_frame, AacConfig, AacFrame, AacStamp, AdtsStream,
+    AudioGain, DualMono, AAC_FRAME_SAMPLES,
 };
 use crate::container::fmp4::{
-    h264_gop_to_fmp4, mpeg2_fragment_duration, mpeg2_gop_to_fmp4, timed_mpeg2_unit,
-    Fmp4AudioSamples, Fmp4Fragment, Mpeg2VideoTimeline, TimedUnit, UnitLeadIn,
+    h264_gop_to_fmp4, make_sound_init_segment, make_sound_media_segment, mpeg2_fragment_duration,
+    mpeg2_gop_to_fmp4, timed_mpeg2_unit, Fmp4AudioSamples, Fmp4Fragment, Mpeg2VideoTimeline,
+    TimedUnit, UnitLeadIn,
 };
 use crate::container::mpegts::{AudioStream, ElementaryKind, ElementaryPacket, MpegTsAvDemuxer};
 use crate::container::rff::RffState;
@@ -42,6 +43,16 @@ const MAX_CONCEALED_AUDIO_FRAMES: u64 = 8;
 /// would make a viewer sit through the whole jump, so it is left as a gap in
 /// the presentation instead -- see [`Session::open_a_gap`].
 const MAX_HELD_TICKS: i64 = 30 * TIMESCALE as i64;
+
+/// How much of the sound already read is kept, across every stream of it, for
+/// [`Session::replace_audio`] to go back over.
+///
+/// A `SourceBuffer` holds far more than the few seconds ahead of the playhead:
+/// what has been played stays until a browser runs out of room, and a viewer
+/// can seek back into it. Chrome gives up a hundred and fifty megabytes of
+/// picture before that, which is a minute or two of a broadcast, and two sounds
+/// of a broadcast fill this in five.
+const MAX_KEPT_SOUND_BYTES: usize = 16 * 1024 * 1024;
 
 /// The PES timestamp field is 33 bits and wraps every 26.5 hours (clause
 /// 2.4.3.7), so the distance between two of them is modular.
@@ -98,6 +109,9 @@ pub enum Fragment {
         /// Coded pixels, before the sample aspect ratio stretches them.
         width: u32,
         height: u32,
+        /// The same for the sound, where it is handed out apart and there is
+        /// any. See [`Session::with_sound_apart`].
+        sound: Option<SoundInit>,
     },
     /// One GOP of media.
     Media {
@@ -114,6 +128,10 @@ pub enum Fragment {
         audio_samples: usize,
         /// Picture-accurate field changes in presentation order.
         scans: Vec<VideoScan>,
+        /// The sound that goes with it, where that is handed out apart and there
+        /// is any. `data` then holds the picture alone, and is empty where the
+        /// unit yielded none.
+        sound: Option<Vec<u8>>,
     },
     /// A private PES payload selected from the same service as the media.
     /// It is kept out of fMP4 and exposed to browser consumers as an event.
@@ -125,6 +143,26 @@ pub enum Fragment {
         /// an untimed character-superimpose PES.
         pts: Option<u64>,
     },
+}
+
+/// An initialization segment for the sound on its own.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SoundInit {
+    pub data: Vec<u8>,
+    /// The MIME type to open the `SourceBuffer` with.
+    pub mime_codec: String,
+}
+
+/// Sound to be laid over what a `SourceBuffer` already holds of it.
+#[derive(Clone, Debug)]
+pub struct SoundSegment {
+    /// What to append first, where the segment is not described by what went
+    /// before it.
+    pub init: Option<SoundInit>,
+    pub data: Vec<u8>,
+    /// Where it starts on the presentation timeline, in seconds.
+    pub start: f64,
+    pub samples: usize,
 }
 
 /// What the video of one unit turns into, and what the muxer needs to know
@@ -222,6 +260,40 @@ impl Progress {
             Self::Pending { fragments, .. } => std::mem::take(fragments),
         }
     }
+}
+
+/// The access units one packet of a sound stream completed.
+struct KeptPacket {
+    pid: u16,
+    /// Counted across every sound stream together. See [`AacStamp::packet`].
+    number: u64,
+    pts: Option<u64>,
+    frames: Vec<AacFrame>,
+    /// The same access units taken from the second service, where there is one.
+    second: Option<Vec<AacFrame>>,
+}
+
+impl KeptPacket {
+    fn frames(&self, service: DualMono) -> &[AacFrame] {
+        match (service, &self.second) {
+            (DualMono::Sub, Some(second)) => second,
+            _ => &self.frames,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let frames = self.frames.iter().chain(self.second.iter().flatten());
+        frames.map(|frame| frame.data.len()).sum()
+    }
+}
+
+/// An access unit whose place on the audio track is known, which is what the
+/// access units of another sound stream are placed by.
+#[derive(Clone, Copy)]
+struct Anchor {
+    /// Which access unit of the track it is.
+    index: i64,
+    stamp: AacStamp,
 }
 
 /// How the video reaches the MP4.
@@ -330,6 +402,54 @@ pub enum TimeZero {
     FirstVideoPicture,
 }
 
+/// Everything kept of a sound stream, with its place on the track.
+struct RelaidSound {
+    frames: Vec<(i64, AacFrame)>,
+    /// Whether any of it carried two services to choose between.
+    has_second: bool,
+    /// Where the last stretch was measured from, and the access unit after it.
+    clock: Anchor,
+    next: i64,
+    sample_rate: u32,
+}
+
+/// Where on the audio track a packet stamped `pts` begins, in access units.
+///
+/// Measured from the nearer of the two anchors that arrived around it: past a
+/// jump in the timestamps, one of them is on the far side. `None` where neither
+/// is near enough to be measured from.
+fn place(anchors: &[Anchor], pts: u64, packet: u64, unit: f64) -> Option<f64> {
+    let after = anchors.partition_point(|anchor| anchor.stamp.packet <= packet);
+    let around = [after.checked_sub(1), Some(after)];
+    around
+        .into_iter()
+        .filter_map(|at| anchors.get(at?))
+        .map(|anchor| {
+            let ahead = signed_ticks_since(anchor.stamp.pts as i64, pts as i64);
+            (ahead.abs(), anchor.index as f64 + ahead as f64 / unit)
+        })
+        .min_by_key(|&(distance, _)| distance)
+        .filter(|&(distance, _)| distance <= MAX_HELD_TICKS)
+        .map(|(_, at)| at)
+}
+
+fn sound_init(config: &AacConfig) -> SoundInit {
+    let (data, mime_codec) = make_sound_init_segment(config);
+    SoundInit { data, mime_codec }
+}
+
+/// Stamp the access units of one packet, the first of which is `covered` units
+/// into it.
+fn stamp_frames(frames: &mut [AacFrame], packet: AacStamp, covered: u64, unit: f64) {
+    for (at, frame) in frames.iter_mut().enumerate() {
+        let into = round_half_up((covered + at as u64) as f64 * unit) as u64;
+        frame.stamp = Some(AacStamp {
+            pts: (packet.pts + into) % PTS_MODULUS as u64,
+            packet: packet.packet,
+        });
+    }
+}
+
 /// Streaming transcode of one transport stream.
 pub struct Session {
     demuxer: MpegTsAvDemuxer,
@@ -359,6 +479,17 @@ pub struct Session {
     pending_gops: Vec<Mpeg2Gop>,
     pending_audio: Vec<AacFrame>,
     audio_config: Option<AacConfig>,
+    /// The sound read so far, of every stream the service offers, back to where
+    /// [`MAX_KEPT_SOUND_BYTES`] runs out.
+    kept_sound: VecDeque<KeptPacket>,
+    /// What reads each of those streams, by PID, whether or not it is the one
+    /// the fragments are made from.
+    sound_readers: HashMap<u16, AdtsStream>,
+    kept_sound_bytes: usize,
+    sound_packets: u64,
+    /// Where the sound that has gone out was put, one per packet of it, as far
+    /// back as `kept_sound` goes.
+    anchors: VecDeque<Anchor>,
 
     /// The unit whose pictures a deferred caller is converting. Nothing else
     /// can go out until they come back, because everything after this unit is
@@ -392,6 +523,8 @@ pub struct Session {
     /// caller resuming mid-file, and worked out from the stream otherwise.
     timeline_origin: Option<i64>,
     time_zero: TimeZero,
+    /// See [`Session::with_sound_apart`].
+    sound_apart: bool,
     timelines_aligned: bool,
     /// Sound frames at the front of the track that begin before the origin,
     /// which are dropped rather than placed. See [`Session::place_audio`].
@@ -426,7 +559,7 @@ impl Session {
         service_id: Option<u16>,
     ) -> Self {
         Self {
-            demuxer: MpegTsAvDemuxer::for_service(service_id),
+            demuxer: MpegTsAvDemuxer::for_service(service_id).with_other_audio(),
             ..Self::anchored(options, origin_ticks)
         }
     }
@@ -484,11 +617,331 @@ impl Session {
         self.adts.select_dual_mono(service);
     }
 
+    /// Take the sound from another stream, or from another service of a
+    /// dual-mono one, in the fragments already out as well as in the ones to
+    /// come. `None` leaves that half of the choice as it is, and `from` is how
+    /// far back on the presentation timeline, in seconds, there is anything left
+    /// to replace.
+    ///
+    /// What comes back goes into the `SourceBuffer` the sound has been going
+    /// into, after everything handed out before it. Coded frames take the place
+    /// of the ones at the same times, so what is heard changes at the playhead
+    /// rather than at however far past it the conversion has run, and the
+    /// picture, which is in a buffer of its own, is not touched. It reaches back
+    /// as far as the sound has been kept, which is behind the playhead too, so
+    /// seeking back does not bring the old sound with it.
+    ///
+    /// Nothing comes back where there is nothing to replace: the choice is the
+    /// one in force, or nothing has gone out yet. It is then the same as
+    /// [`Self::select_audio`] and [`Self::select_dual_mono`], as it is for a
+    /// stream at a sample rate of its own, whose access units do not fall where
+    /// the ones they would replace did, and for a session that hands the sound
+    /// out with the picture.
+    ///
+    /// The pictures of a unit being converted by the caller have its sound
+    /// waiting beside them, so this is refused until they are handed back.
+    pub fn replace_audio(
+        &mut self,
+        pid: Option<u16>,
+        service: Option<DualMono>,
+        from: f64,
+    ) -> Result<Vec<SoundSegment>> {
+        self.expect_nothing_in_flight()?;
+        let wanted = pid.or(self.demuxer.audio_pid());
+        let service = service.unwrap_or(self.adts.dual_mono());
+        let moves = wanted != self.demuxer.audio_pid();
+        if !moves && service == self.adts.dual_mono() {
+            // Still a choice, for a program map that has yet to come, and one
+            // that takes the place of any other still waiting to take effect.
+            if let Some(pid) = pid {
+                self.select_audio(pid);
+            }
+            return Ok(Vec::new());
+        }
+        let relaid = match (wanted, &self.described_audio) {
+            (Some(wanted), Some(described))
+                if self.sound_apart && self.initialized && self.audio_frames_before_origin == 0 =>
+            {
+                self.relay_sound(wanted, service, described.sample_rate)
+            }
+            _ => None,
+        };
+        let Some(relaid) =
+            relaid.filter(|_| wanted.is_some_and(|wanted| self.demuxer.exchange_audio(wanted)))
+        else {
+            if let Some(pid) = pid {
+                self.select_audio(pid);
+            }
+            self.select_dual_mono(service);
+            return Ok(Vec::new());
+        };
+        // The reader has been over the same bytes and stands where they end, so
+        // what comes next is read as if this had been the choice all along.
+        let changes = moves || relaid.has_second;
+        if let Some(reader) = wanted.and_then(|pid| self.sound_readers.get(&pid)) {
+            self.adts = reader.clone();
+        }
+        self.adts.select_dual_mono(service);
+        self.audio_pid = wanted;
+        self.audio_realigning = false;
+        self.audio_clock_start_pts = Some(relaid.clock.stamp.pts);
+        self.audio_clock_frames = (relaid.next - relaid.clock.index) as u64;
+        self.audio_clock_sample_rate = Some(relaid.sample_rate);
+        if !changes {
+            return Ok(Vec::new());
+        }
+
+        let emitted = self.audio_frames_emitted as i64;
+        // The first access unit that is not over by then.
+        let origin = self.audio_decode_time_at(0, relaid.sample_rate) as f64;
+        let from = (from * relaid.sample_rate as f64 - origin) / AAC_FRAME_SAMPLES as f64;
+        let from = from.floor() as i64;
+        self.pending_audio.clear();
+        let mut out = Vec::new();
+        // One run for each stretch without a hole in it and under one
+        // configuration, since that is all one segment can hold.
+        let mut run: Vec<AacFrame> = Vec::new();
+        let mut run_start = 0;
+        self.anchors.clear();
+        for (index, frame) in relaid.frames {
+            self.audio_config = Some(frame.config.clone());
+            if index >= emitted {
+                self.pending_audio.push(frame);
+                continue;
+            }
+            if index < 0 {
+                continue;
+            }
+            self.note_anchor(index, &frame);
+            if index < from {
+                continue;
+            }
+            let joins = run.first().is_some_and(|first| {
+                first.config == frame.config && run_start + run.len() as i64 == index
+            });
+            if !joins {
+                self.lay_over(run_start, std::mem::take(&mut run), &mut out);
+                run_start = index;
+            }
+            run.push(frame);
+        }
+        self.lay_over(run_start, run, &mut out);
+        Ok(out)
+    }
+
+    /// Put one run of access units over the ones at the same times.
+    fn lay_over(&mut self, index: i64, frames: Vec<AacFrame>, out: &mut Vec<SoundSegment>) {
+        let Some(config) = frames.first().map(|frame| frame.config.clone()) else {
+            return;
+        };
+        let init = (self.described_audio.as_ref() != Some(&config)).then(|| sound_init(&config));
+        self.described_audio = Some(config.clone());
+        let samples = frames.len();
+        let base_decode_time = self.audio_decode_time_at(index as u64, config.sample_rate);
+        let start = base_decode_time as f64 / config.sample_rate as f64;
+        let track = Fmp4AudioSamples {
+            config,
+            samples: frames.into_iter().map(|frame| frame.data).collect(),
+            base_decode_time,
+        };
+        out.push(SoundSegment {
+            init,
+            data: make_sound_media_segment(&track, self.sequence_number),
+            start,
+            samples,
+        });
+        self.sequence_number += 1;
+    }
+
+    /// Say where on the audio track each access unit kept of a sound stream
+    /// belongs.
+    ///
+    /// The place comes from the sound that is on the track already: a packet is
+    /// measured against the access unit the source sent nearest to it. That
+    /// keeps the new sound where the old one was even where the timestamps
+    /// jump, which is where neither stream says on its own how far along the
+    /// track it is.
+    ///
+    /// `None` where the stream cannot take the place of the one on the track.
+    fn relay_sound(&self, pid: u16, service: DualMono, sample_rate: u32) -> Option<RelaidSound> {
+        let emitted = self.audio_frames_emitted as i64;
+        let pending = self
+            .pending_audio
+            .iter()
+            .enumerate()
+            .filter_map(|(at, frame)| {
+                Some(Anchor {
+                    index: emitted + at as i64,
+                    stamp: frame.stamp?,
+                })
+            });
+        let anchors: Vec<Anchor> = self.anchors.iter().copied().chain(pending).collect();
+        let unit = (AAC_FRAME_SAMPLES * TIMESCALE) as f64 / sample_rate as f64;
+        let mut frames: Vec<(i64, AacFrame)> = Vec::new();
+        // Where the current stretch was measured from, how far off a whole
+        // access unit it began, and which access unit comes next.
+        let mut clock: Option<(Anchor, f64)> = None;
+        let mut next = 0;
+        let mut has_second = false;
+        for packet in self.kept_sound.iter().filter(|packet| packet.pid == pid) {
+            let mut read = packet.frames(service).to_vec();
+            has_second |= packet.second.is_some();
+            let Some(first) = read.first().cloned() else {
+                continue;
+            };
+            if read
+                .iter()
+                .any(|frame| frame.config.sample_rate != sample_rate)
+            {
+                return None;
+            }
+            if let Some(pts) = packet.pts {
+                let Some(at) = place(&anchors, pts, packet.number, unit) else {
+                    continue;
+                };
+                let stamp = AacStamp {
+                    pts,
+                    packet: packet.number,
+                };
+                let resync = |at: f64| {
+                    let index = round_half_up(at) as i64;
+                    (Anchor { index, stamp }, at - index as f64)
+                };
+                let (_, phase) = *clock.get_or_insert_with(|| {
+                    let started = resync(at);
+                    next = started.0.index;
+                    started
+                });
+                let index = round_half_up(at - phase) as i64;
+                let missing = index - next;
+                if missing < 0 {
+                    // Covered already, whole or in part.
+                    read.drain(..((-missing) as usize).min(read.len()));
+                    if (-missing) as f64 * unit > MAX_HELD_TICKS as f64 {
+                        return None;
+                    }
+                    if read.is_empty() {
+                        continue;
+                    }
+                } else if missing as u64 <= MAX_CONCEALED_AUDIO_FRAMES {
+                    for _ in 0..missing {
+                        frames.push((next, first.clone()));
+                        next += 1;
+                    }
+                } else if missing as f64 * unit <= MAX_HELD_TICKS as f64 {
+                    if let Some(silence) = silent_frame(&first.config) {
+                        for _ in 0..missing {
+                            frames.push((next, silence.clone()));
+                            next += 1;
+                        }
+                    }
+                } else {
+                    let started = resync(at);
+                    next = started.0.index;
+                    clock = Some(started);
+                }
+                stamp_frames(&mut read, stamp, (-missing).max(0) as u64, unit);
+            } else if clock.is_none() {
+                // Nothing says where this belongs yet.
+                continue;
+            }
+            for frame in read {
+                frames.push((next, frame));
+                next += 1;
+            }
+        }
+        clock.map(|(clock, _)| RelaidSound {
+            frames,
+            has_second,
+            clock,
+            next,
+            sample_rate,
+        })
+    }
+
+    /// Read one packet of sound and keep what is in it for
+    /// [`Self::replace_audio`].
+    ///
+    /// The stream the fragments are made from is read here as well as on its way
+    /// to them, by a reader of its own: what goes to the fragments is measured
+    /// against the clock as it goes and cannot be gone back over. It is a few
+    /// milliseconds of work to the second, and reading minutes of sound only
+    /// once somebody asks for it would keep them waiting.
+    fn keep_sound(&mut self, packet: &ElementaryPacket) -> u64 {
+        let number = self.sound_packets;
+        self.sound_packets += 1;
+        if !self.sound_apart {
+            return number;
+        }
+        let gain = self.adts.audio_gain();
+        let reader = self.sound_readers.entry(packet.pid).or_insert_with(|| {
+            let mut reader = AdtsStream::new();
+            reader.set_audio_gain(gain);
+            reader
+        });
+        if packet.discontinuity {
+            reader.discard_pending();
+        }
+        // Where the services part is only known once the packet is read, so the
+        // second is read by going over it again from where the first started.
+        let mut again = reader.clone();
+        let Ok(frames) = reader.push(&packet.data) else {
+            // Not a sound this can carry. Refusing it is for whoever asks to
+            // hear it, not for a stream that is only being kept.
+            self.sound_readers.remove(&packet.pid);
+            return number;
+        };
+        let second = reader.is_dual_mono().then(|| {
+            again.select_dual_mono(DualMono::Sub);
+            again.push(&packet.data).unwrap_or_default()
+        });
+        let kept = KeptPacket {
+            pid: packet.pid,
+            number,
+            pts: packet.pts,
+            frames,
+            second,
+        };
+        self.kept_sound_bytes += kept.bytes();
+        self.kept_sound.push_back(kept);
+        while self.kept_sound_bytes > MAX_KEPT_SOUND_BYTES {
+            let Some(oldest) = self.kept_sound.pop_front() else {
+                break;
+            };
+            self.kept_sound_bytes -= oldest.bytes();
+            while self
+                .anchors
+                .front()
+                .is_some_and(|anchor| anchor.stamp.packet < oldest.number)
+            {
+                self.anchors.pop_front();
+            }
+        }
+        number
+    }
+
+    /// Remember where one access unit went, if it is the first of its packet.
+    fn note_anchor(&mut self, index: i64, frame: &AacFrame) {
+        let Some(stamp) = frame.stamp else {
+            return;
+        };
+        if self
+            .anchors
+            .back()
+            .is_none_or(|last| last.stamp.packet != stamp.packet)
+        {
+            self.anchors.push_back(Anchor { index, stamp });
+        }
+    }
+
     /// Raise the sound of every audio frame read from here on. See
     /// [`AudioGain`]. Nothing about the sound's description changes, so this
     /// can be set at any point without a new initialization segment.
     pub fn set_audio_gain(&mut self, gain: AudioGain) {
         self.adts.set_audio_gain(gain);
+        for reader in self.sound_readers.values_mut() {
+            reader.set_audio_gain(gain);
+        }
     }
 
     pub fn dropped(&self) -> u64 {
@@ -513,7 +966,7 @@ impl Session {
     /// them where the viewer asked to be.
     pub fn anchored(options: TranscodeOptions, origin_ticks: Option<u64>) -> Self {
         Self {
-            demuxer: MpegTsAvDemuxer::new(),
+            demuxer: MpegTsAvDemuxer::new().with_other_audio(),
             gops: Mpeg2GopStream::new(),
             adts: AdtsStream::new(),
             video: match options.video {
@@ -540,6 +993,11 @@ impl Session {
             pending_gops: Vec::new(),
             pending_audio: Vec::new(),
             audio_config: None,
+            kept_sound: VecDeque::new(),
+            sound_readers: HashMap::new(),
+            kept_sound_bytes: 0,
+            sound_packets: 0,
+            anchors: VecDeque::new(),
             converting: None,
             pending_packets: VecDeque::new(),
             phase: Phase::Feeding,
@@ -553,6 +1011,7 @@ impl Session {
             audio_origin_ticks: 0,
             timeline_origin: origin_ticks.map(|ticks| ticks as i64),
             time_zero: TimeZero::Preroll,
+            sound_apart: false,
             timelines_aligned: false,
             audio_frames_before_origin: 0,
             expected_pts: None,
@@ -575,6 +1034,18 @@ impl Session {
     /// keeps that origin whatever is chosen here.
     pub fn with_time_zero(mut self, time_zero: TimeZero) -> Self {
         self.time_zero = time_zero;
+        self
+    }
+
+    /// Hand the sound out in segments of its own, beside the picture's rather
+    /// than in the same ones, so that each can go into its own `SourceBuffer`.
+    ///
+    /// That is what [`Self::replace_audio`] takes. A `SourceBuffer` holding both
+    /// tracks takes appends to them as one run of the timeline: going back over
+    /// the sound goes back over the picture as well, and Chrome removes what it
+    /// held of that from there on.
+    pub fn with_sound_apart(mut self) -> Self {
+        self.sound_apart = true;
         self
     }
 
@@ -754,7 +1225,11 @@ impl Session {
                     );
                     self.pending_gops.extend(units);
                 }
+                ElementaryKind::OtherAudio => {
+                    self.keep_sound(&packet);
+                }
                 ElementaryKind::Audio => {
+                    let number = self.keep_sound(&packet);
                     if packet.discontinuity {
                         self.adts.discard_pending();
                     }
@@ -786,7 +1261,22 @@ impl Session {
                     if let Some(config) = frames.last().map(|frame| frame.config.clone()) {
                         self.audio_config = Some(config);
                     }
+                    let read = frames.len();
                     self.conceal_audio_gap(packet.pts, &mut frames);
+                    if let (Some(pts), Some(first)) = (packet.pts, frames.first()) {
+                        // What was put in front of the packet's own access
+                        // units has no place in the source to be stamped with,
+                        // and what was taken from there moves the rest along.
+                        let unit = (AAC_FRAME_SAMPLES * TIMESCALE) as f64
+                            / first.config.sample_rate as f64;
+                        let filled = frames.len().saturating_sub(read);
+                        let covered = read.saturating_sub(frames.len()) as u64;
+                        let stamp = AacStamp {
+                            pts,
+                            packet: number,
+                        };
+                        stamp_frames(&mut frames[filled..], stamp, covered, unit);
+                    }
                     self.pending_audio.extend(frames);
                 }
                 ElementaryKind::PrivateStream1 | ElementaryKind::PrivateStream2 => {
@@ -1332,9 +1822,14 @@ impl Session {
 
     /// Decode time of the next audio sample, in the audio track's own timescale.
     fn audio_base_decode_time(&self, rate: u32) -> u64 {
+        self.audio_decode_time_at(self.audio_frames_emitted, rate)
+    }
+
+    /// The same for any access unit of the track.
+    fn audio_decode_time_at(&self, index: u64, rate: u32) -> u64 {
         let origin =
             round_half_up((self.audio_origin_ticks * rate as u64) as f64 / TIMESCALE as f64);
-        origin as u64 + self.audio_frames_emitted * AAC_FRAME_SAMPLES
+        origin as u64 + index * AAC_FRAME_SAMPLES
     }
 
     /// Package a committed unit and hand its fragment out.
@@ -1388,10 +1883,13 @@ impl Session {
             gop,
             &plan,
             starts_at_idr,
-            config.as_ref(),
-            audio_track.as_ref(),
+            config.as_ref().filter(|_| !self.sound_apart),
+            audio_track.as_ref().filter(|_| !self.sound_apart),
             h264,
         )?;
+        let sound = audio_track
+            .filter(|track| self.sound_apart && !track.samples.is_empty())
+            .map(|track| make_sound_media_segment(&track, self.sequence_number));
         // A unit that yielded no picture, with no audio to carry alongside it,
         // makes a moof describing no samples of anything. A recording cut mid
         // group ends with one, and there is nothing in it for a SourceBuffer to
@@ -1415,6 +1913,9 @@ impl Session {
                 Some(start + fragment.duration.saturating_sub(hold).saturating_add(clip) as i64);
         }
         self.rff = plan.timed().after;
+        for (at, frame) in audio_frames.iter().enumerate() {
+            self.note_anchor((self.audio_frames_emitted + at as u64) as i64, frame);
+        }
         self.audio_frames_emitted += audio_frames.len() as u64;
         self.gops_emitted += 1;
 
@@ -1426,12 +1927,14 @@ impl Session {
             self.initialized = true;
             self.describe_pending = false;
             self.described = description;
+            let sound = config.as_ref().filter(|_| self.sound_apart).map(sound_init);
             self.described_audio = config;
             out.push(Fragment::Init {
                 data: fragment.init_segment,
                 mime_codec: fragment.mime_codec,
                 width: description.map_or(0, |description| description.width),
                 height: description.map_or(0, |description| description.height),
+                sound,
             });
         }
         let random_access = starts_at_idr || recovery_point;
@@ -1442,14 +1945,22 @@ impl Session {
                 .media_bytes_since_random_access
                 .saturating_add(fragment.media_segment.len());
         }
+        // A segment of no samples is not something to append, and the sound that
+        // would have been beside it is somewhere else.
+        let data = if self.sound_apart && fragment.sample_count == 0 {
+            Vec::new()
+        } else {
+            fragment.media_segment
+        };
         out.push(Fragment::Media {
-            data: fragment.media_segment,
+            data,
             start,
             random_access,
             restart_offset: gop.restart_offset,
             video_samples: fragment.sample_count,
             audio_samples: audio_frames.len(),
             scans,
+            sound,
         });
         Ok(())
     }

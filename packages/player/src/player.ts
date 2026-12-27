@@ -21,6 +21,7 @@ import {
   type AudioTracks,
   type Command,
   type Notification,
+  type Opening,
   type PlayerState,
   type PrivateStream,
   type Progress,
@@ -349,6 +350,8 @@ export class Mpeg2TsPlayer extends EventTarget {
    * media the read is about to throw away.
    */
   #rereading = false;
+  /** How often playback has run dry since the last seek; see #onSoundReplaced. */
+  #dryRuns = 0;
   /**
    * Whether the seek behind that read landed in the media it throws away, and
    * so has to be made again once the read's own media is in. See #onFirstMedia.
@@ -427,26 +430,27 @@ export class Mpeg2TsPlayer extends EventTarget {
   }
 
   /**
-   * Take the sound from another of the service's streams from here on.
+   * Take the sound from another of the service's streams.
    *
-   * From here on, and no further back: the fragments already converted carry
-   * the sound they were made with and are in the buffer being played, so the
-   * change arrives when the playhead reaches what is being converted now --
-   * a few seconds on a live stream, and however far ahead the buffer has run
-   * on a recording. Emptying the buffer to make it immediate would take the
-   * picture with it.
+   * What is already converted is gone back over, so the change is heard at the
+   * playhead rather than where the conversion had got to, and seeking back into
+   * the buffer does not bring the old sound with it. The picture is left alone
+   * and nothing is fetched again. What the browser had already taken from the
+   * buffer to play next is still the old sound, a few tenths of a second of it.
+   * It takes more each time playback runs dry, and from the second time on the
+   * playhead is put back where it stands for it to let go of that: a `seeking`
+   * and a `seeked` the viewer did not ask for.
+   *
+   * A stream whose sample rate is not that of the one playing takes over from
+   * what is converted next, as does one this service has only now begun to
+   * carry from where it begins.
    *
    * The PID is one of `audio.available`. One the program map has yet to name
    * is remembered until it does, so a page restoring a viewer's choice may
    * call this before the map arrives.
    */
   selectAudio(pid: number): void {
-    this.#worker?.postMessage({
-      type: "audio",
-      id: this.#generation,
-      pid,
-      dualMonoSub: null,
-    } satisfies Command);
+    this.#chooseSound(pid, null);
   }
 
   /**
@@ -454,15 +458,20 @@ export class Mpeg2TsPlayer extends EventTarget {
    * two channels of one stream rather than two streams.
    *
    * A bilingual broadcast in Japan is carried either way, and which way is not
-   * the viewer's business: `audio.dualMono` says which control to offer. This
-   * one describes nothing anew, so the change costs no restart point.
+   * the viewer's business: `audio.dualMono` says which control to offer.
    */
   selectDualMono(sub: boolean): void {
+    this.#chooseSound(null, sub);
+  }
+
+  #chooseSound(pid: number | null, dualMonoSub: boolean | null): void {
+    const { buffered } = this.video;
     this.#worker?.postMessage({
       type: "audio",
       id: this.#generation,
-      pid: null,
-      dualMonoSub: sub,
+      pid,
+      dualMonoSub,
+      from: buffered.length > 0 ? buffered.start(0) : 0,
     } satisfies Command);
   }
 
@@ -731,8 +740,8 @@ export class Mpeg2TsPlayer extends EventTarget {
         this.#mark("attached", now());
         break;
       case "open":
-        this.#deinterlacer?.encodedVideo?.append(notification.data);
-        this.#openSink(notification.mimeCodec, notification.data);
+        this.#deinterlacer?.encodedVideo?.append(notification.picture.data);
+        this.#openSink(notification.picture, notification.sound);
         break;
       case "video-config":
         this.#setCodedSize(
@@ -742,12 +751,20 @@ export class Mpeg2TsPlayer extends EventTarget {
         );
         break;
       case "fragment":
-        this.#deinterlacer?.encodedVideo?.append(notification.data);
+        if (notification.picture)
+          this.#deinterlacer?.encodedVideo?.append(notification.picture);
         this.#sink?.push(
-          notification.data,
+          notification.picture,
+          notification.sound,
           notification.start,
           notification.randomAccess,
         );
+        break;
+      case "replace-sound":
+        this.#sink?.replaceSound(notification.segments);
+        break;
+      case "sound-replaced":
+        this.#onSoundReplaced();
         break;
       case "opened":
         this.#setState("converting");
@@ -823,7 +840,7 @@ export class Mpeg2TsPlayer extends EventTarget {
   };
 
   /** Open a MediaSource here, for browsers that cannot have one in a worker. */
-  #openSink(mimeCodec: string, data: ArrayBuffer): void {
+  #openSink(picture: Opening, sound: Opening | null): void {
     const id = this.#generation;
     // A seek opens the stream again, with the initialization segment of
     // wherever it landed. The MediaSource behind it is the same one: rebuilding
@@ -837,7 +854,7 @@ export class Mpeg2TsPlayer extends EventTarget {
       this.#fail(toError(error));
       return;
     }
-    sink.open(mimeCodec, data).then(
+    sink.open(picture, sound).then(
       // The worker is waiting on flow to know the open succeeded. Going
       // through ready() rather than saying true covers the case where the
       // append filled the queue on its own.
@@ -861,6 +878,9 @@ export class Mpeg2TsPlayer extends EventTarget {
       keepBehindSeconds:
         this.#options.keepBehindSeconds ?? DEFAULT_KEEP_BEHIND_SECONDS,
       seek: (time) => this.#onFirstMedia(time),
+      onSoundReplaced: () => {
+        if (id === this.#generation) this.#onSoundReplaced();
+      },
       onMark: (name) => this.#mark(name, now()),
       onReadyChange: (ready) => this.#report(id, { type: "flow", id, ready }),
       onBlocked: (blocked) => {
@@ -941,6 +961,7 @@ export class Mpeg2TsPlayer extends EventTarget {
    * and nothing would bring the media back.
    */
   #onSeeking = (): void => {
+    this.#dryRuns = 0;
     if (this.#duration === null) return;
     if (this.#state === "idle" || this.#state === "error") return;
     const time = this.video.currentTime;
@@ -982,10 +1003,31 @@ export class Mpeg2TsPlayer extends EventTarget {
       this.video.currentTime = currentTime;
   }
 
+  /**
+   * Have the browser let go of the sound it has taken out of the buffer, where
+   * that has grown to more than a viewer should wait through.
+   *
+   * Chrome decodes ahead of the playhead, and further each time playback runs
+   * dry. A choice of sound was heard 0.29 s later on a stream that never had,
+   * 0.89 s later on one that had once, and 1.7 s and 3.1 s later on ones that
+   * had again (measured on Chromium 158). A seek empties that and starts it
+   * over, and one to where the playhead stands stays inside the buffer: nothing
+   * is read again. It stops playback for as long as the browser takes to decode
+   * up to there, though, so a stream that has run dry only once keeps the wait.
+   */
+  #onSoundReplaced(): void {
+    if (this.#dryRuns < 2 || this.#rereading) return;
+    const { currentTime, seeking, ended } = this.video;
+    if (seeking || ended || !this.#isBuffered(currentTime)) return;
+    this.video.currentTime = currentTime;
+  }
+
   #onTimedEvent = (event: Event): void => {
     if (this.#state === "idle") return;
     this.#mark(event.type as TimingMark, now());
-    if (event.type === "waiting") this.#crossGap();
+    if (event.type !== "waiting") return;
+    if (!this.video.seeking && this.video.played.length > 0) this.#dryRuns++;
+    this.#crossGap();
   };
 
   /**
@@ -1090,6 +1132,7 @@ export class Mpeg2TsPlayer extends EventTarget {
   #teardown(): void {
     this.#stopPlayhead();
     this.#rereading = false;
+    this.#dryRuns = 0;
     this.#seekAgain = false;
     this.#deinterlacer?.encodedVideo?.reset();
     this.#clearVideoTimeline();

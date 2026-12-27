@@ -205,6 +205,10 @@ mod private_stream_tests {
 pub enum ElementaryKind {
     Video,
     Audio,
+    /// A sound stream of the chosen service other than the one being read. Only
+    /// handed out where it was asked for; see
+    /// [`MpegTsAvDemuxer::with_other_audio`].
+    OtherAudio,
     PrivateStream1,
     PrivateStream2,
 }
@@ -213,7 +217,7 @@ impl ElementaryKind {
     fn accepts_stream_id(self, stream_id: u8) -> bool {
         match self {
             Self::Video => (0xe0..=0xef).contains(&stream_id),
-            Self::Audio => (0xc0..=0xdf).contains(&stream_id),
+            Self::Audio | Self::OtherAudio => (0xc0..=0xdf).contains(&stream_id),
             Self::PrivateStream1 => stream_id == 0xbd,
             Self::PrivateStream2 => stream_id == 0xbf,
         }
@@ -610,6 +614,12 @@ impl ProgramMap {
             self.audio_streams = deferred.audio_streams;
             self.private_streams = deferred.private_streams;
         }
+    }
+
+    /// Whether this is a sound stream of the chosen service, but not the one
+    /// being read.
+    fn is_other_audio(&self, pid: u16) -> bool {
+        self.audio_pid != Some(pid) && self.audio_streams.iter().any(|stream| stream.pid == pid)
     }
 
     fn wants(&self, pid: u16) -> bool {
@@ -1037,6 +1047,10 @@ pub struct MpegTsAvDemuxer {
     /// A sound stream the caller has asked to be read instead, which takes
     /// effect at the next packet boundary; see [`MpegTsAvDemuxer::select_audio`].
     audio_switch: Option<u16>,
+    /// Whether the service's other sound streams are handed out as well, and
+    /// what has accumulated of each.
+    keeps_other_audio: bool,
+    other_audio: HashMap<u16, PesState>,
     private: HashMap<PrivateStream, PesState>,
     video_pts: Option<u64>,
     audio_pts: Option<u64>,
@@ -1063,6 +1077,14 @@ impl MpegTsAvDemuxer {
             },
             ..Self::default()
         }
+    }
+
+    /// Hand out the packets of the service's other sound streams too, as
+    /// [`ElementaryKind::OtherAudio`], so that a caller can go back over what
+    /// it has made with a sound that was not the one being read.
+    pub fn with_other_audio(mut self) -> Self {
+        self.keeps_other_audio = true;
+        self
     }
 
     /// The service the streams being demuxed belong to, once a program map has
@@ -1121,6 +1143,37 @@ impl MpegTsAvDemuxer {
         {
             self.audio_switch = Some(pid);
         }
+    }
+
+    /// Read the sound from another of the service's streams, for a caller that
+    /// holds every packet this has handed out of both.
+    ///
+    /// Unlike [`Self::select_audio`], the packet accumulating on each stream is
+    /// kept: the next one out of `pid` follows the last
+    /// [`ElementaryKind::OtherAudio`] of it with nothing missing between them.
+    /// Returns whether the service offers the stream.
+    pub(crate) fn exchange_audio(&mut self, pid: u16) -> bool {
+        if !self
+            .program
+            .audio_streams
+            .iter()
+            .any(|stream| stream.pid == pid)
+        {
+            return false;
+        }
+        self.program.wanted_audio = Some(pid);
+        self.audio_switch = None;
+        if self.program.audio_pid == Some(pid) {
+            return true;
+        }
+        let arriving = self.other_audio.remove(&pid).unwrap_or_default();
+        let leaving = std::mem::replace(&mut self.audio, arriving);
+        if let Some(left) = self.program.audio_pid.replace(pid) {
+            self.other_audio.insert(left, leaving);
+        }
+        self.superseded_audio = None;
+        self.audio_pts = None;
+        true
     }
 
     fn take_audio_switch(&mut self) -> Result<()> {
@@ -1276,6 +1329,9 @@ impl MpegTsAvDemuxer {
                         self.audio_pts = None;
                     }
                 }
+                let program = &self.program;
+                self.other_audio
+                    .retain(|&pid, _| program.is_other_audio(pid));
                 let fallback_pts = self.fallback_pts();
                 self.private.retain(|stream, state| {
                     let retained = self.program.private_streams.contains(stream);
@@ -1335,6 +1391,11 @@ impl MpegTsAvDemuxer {
                 .find(|stream| stream.pid == packet.pid)
             {
                 (stream.kind(), self.private.entry(*stream).or_default())
+            } else if self.keeps_other_audio && self.program.is_other_audio(packet.pid) {
+                (
+                    ElementaryKind::OtherAudio,
+                    self.other_audio.entry(packet.pid).or_default(),
+                )
             } else {
                 continue;
             };
@@ -1398,7 +1459,8 @@ impl MpegTsAvDemuxer {
             || self
                 .superseded_audio
                 .as_ref()
-                .is_some_and(|stream| stream.pid == packet.pid);
+                .is_some_and(|stream| stream.pid == packet.pid)
+            || (self.keeps_other_audio && self.program.is_other_audio(packet.pid));
         let is_accepted_pid = is_elementary_pid || self.program.wants(packet.pid);
         let previous = self.continuity.remove(&packet.pid);
 
@@ -1496,6 +1558,9 @@ impl MpegTsAvDemuxer {
                 .state
                 .discard_at_discontinuity();
         }
+        if let Some(state) = self.other_audio.get_mut(&pid) {
+            state.discard_at_discontinuity();
+        }
         for (stream, state) in &mut self.private {
             if stream.pid == pid {
                 state.discard_at_discontinuity();
@@ -1527,6 +1592,9 @@ impl MpegTsAvDemuxer {
         if let Some(audio_pid) = self.program.audio_pid {
             self.audio
                 .flush(ElementaryKind::Audio, audio_pid, &mut output, None);
+        }
+        for (&pid, state) in &mut self.other_audio {
+            state.flush(ElementaryKind::OtherAudio, pid, &mut output, None);
         }
         for (stream, state) in &mut self.private {
             state.flush(

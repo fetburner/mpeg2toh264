@@ -40,7 +40,7 @@ pub use mpeg2::headers::{
     pictures_interlacing, stream_sequence_description, Interlacing, SequenceDescription,
 };
 pub use session::VideoScan;
-pub use session::{Fragment, Progress, Session, TimeZero};
+pub use session::{Fragment, Progress, Session, SoundInit, SoundSegment, TimeZero};
 pub use transcode::{
     plan_unit, transcode, IncrementalTranscoder, OpenGopRecovery, PictureEncoder, TranscodeOptions,
     TranscodeResult, UnitPlan, UnitRequest, VideoMode,

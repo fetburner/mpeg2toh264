@@ -8,7 +8,8 @@
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use mpeg2toh264::job::PictureOutput;
 use mpeg2toh264::{
-    AudioGain, DualMono, Fragment, OpenGopRecovery, Progress, TimeZero, TranscodeOptions, VideoMode,
+    AudioGain, DualMono, Fragment, OpenGopRecovery, Progress, SoundInit, SoundSegment, TimeZero,
+    TranscodeOptions, VideoMode,
 };
 use wasm_bindgen::prelude::*;
 
@@ -31,6 +32,11 @@ export type Fragment =
       mimeCodec: string;
       width: number;
       height: number;
+      /**
+       * The same for the sound, where it is handed out apart and there is any;
+       * see `soundApart`. The rest then describes the picture alone.
+       */
+      sound: SoundInit | null;
     }
   | {
       kind: "media";
@@ -49,6 +55,11 @@ export type Fragment =
         interlaced: boolean;
         topFieldFirst: boolean;
       }[];
+      /**
+       * The sound that goes with it, where that is handed out apart and there is
+       * any. `data` is then the picture alone, and empty where there is none.
+       */
+      sound: Uint8Array | null;
     }
   | {
       kind: "private-stream";
@@ -59,6 +70,21 @@ export type Fragment =
       /** Absolute 90 kHz timestamp, or null when no media clock is available. */
       pts: number | null;
     };
+
+/** An initialization segment for a `SourceBuffer` of sound alone. */
+export type SoundInit = {
+  data: Uint8Array;
+  mimeCodec: string;
+};
+
+/** Sound to lay over what a `SourceBuffer` already holds of it. */
+export type SoundSegment = {
+  /** What to append first, where the last one does not describe this. */
+  init: SoundInit | null;
+  data: Uint8Array;
+  /** Where it starts on the presentation timeline, in seconds. */
+  start: number;
+};
 
 /**
  * How far a session got, for a caller converting the pictures itself.
@@ -111,6 +137,8 @@ extern "C" {
     pub type ProgressObject;
     #[wasm_bindgen(typescript_type = "AudioStream[]")]
     pub type AudioStreamArray;
+    #[wasm_bindgen(typescript_type = "SoundSegment[]")]
+    pub type SoundSegmentArray;
 }
 
 /// Streaming transcode of one transport stream.
@@ -176,6 +204,9 @@ impl Session {
     /// conversion costs almost nothing -- but a browser that does not decode
     /// MPEG-2 plays none of it. Ask `MediaSource.isTypeSupported` with the
     /// `mimeCodec` the init fragment reports before relying on it.
+    ///
+    /// `soundApart` hands the sound out in segments of its own, for a
+    /// `SourceBuffer` of its own, which is what `replaceAudio` needs.
     #[wasm_bindgen(constructor)]
     pub fn new(
         oversample: Option<f64>,
@@ -186,6 +217,7 @@ impl Session {
         passthrough: Option<bool>,
         open_gop_recovery: Option<String>,
         zero_at_first_video: Option<bool>,
+        sound_apart: Option<bool>,
     ) -> Result<Session, JsError> {
         let defaults = TranscodeOptions::default();
         let oversample = oversample.unwrap_or(defaults.oversample);
@@ -218,24 +250,28 @@ impl Session {
         } else {
             TimeZero::Preroll
         };
-        Ok(Self {
-            inner: mpeg2toh264::Session::for_service(
-                TranscodeOptions {
-                    oversample,
-                    recovery_interval: recovery_interval as usize,
-                    open_gop_recovery,
-                    split_field_samples: split_field_samples
-                        .unwrap_or(defaults.split_field_samples),
-                    video: if passthrough.unwrap_or(false) {
-                        VideoMode::Passthrough
-                    } else {
-                        VideoMode::Transcode
-                    },
+        let inner = mpeg2toh264::Session::for_service(
+            TranscodeOptions {
+                oversample,
+                recovery_interval: recovery_interval as usize,
+                open_gop_recovery,
+                split_field_samples: split_field_samples.unwrap_or(defaults.split_field_samples),
+                video: if passthrough.unwrap_or(false) {
+                    VideoMode::Passthrough
+                } else {
+                    VideoMode::Transcode
                 },
-                origin,
-                service_id,
-            )
-            .with_time_zero(time_zero),
+            },
+            origin,
+            service_id,
+        )
+        .with_time_zero(time_zero);
+        Ok(Self {
+            inner: if sound_apart.unwrap_or(false) {
+                inner.with_sound_apart()
+            } else {
+                inner
+            },
         })
     }
 
@@ -321,6 +357,37 @@ impl Session {
     pub fn select_dual_mono(&mut self, sub: bool) {
         self.inner
             .select_dual_mono(if sub { DualMono::Sub } else { DualMono::Main });
+    }
+
+    /// Take the sound from another stream, or from another service of a
+    /// dual-mono one, in what has been handed out as well as in what is to come.
+    /// `undefined` leaves that half of the choice as it is.
+    ///
+    /// Append what comes back to the `SourceBuffer` of the sound, after
+    /// everything handed out before it. `from` is how far back that buffer
+    /// reaches, in seconds. Nothing comes back where nothing has to change, or
+    /// where the session was not told `soundApart`; the choice then holds from
+    /// here on, as `selectAudio` and `selectDualMono` have it.
+    ///
+    /// Not to be called between `pushDeferred` handing out jobs and `complete`
+    /// taking the last of them back.
+    #[wasm_bindgen(js_name = replaceAudio)]
+    pub fn replace_audio(
+        &mut self,
+        pid: Option<u16>,
+        sub: Option<bool>,
+        from: f64,
+    ) -> Result<SoundSegmentArray, JsError> {
+        let service = sub.map(|sub| if sub { DualMono::Sub } else { DualMono::Main });
+        let segments = self
+            .inner
+            .replace_audio(pid, service, from)
+            .map_err(to_js_error)?;
+        let array = Array::new_with_length(segments.len() as u32);
+        for (index, segment) in segments.into_iter().enumerate() {
+            array.set(index as u32, to_js_sound_segment(segment)?);
+        }
+        Ok(JsValue::from(array).unchecked_into())
     }
 
     /// Raise the sound of every audio frame read from here on, in steps of
@@ -515,12 +582,14 @@ fn to_js_fragment(fragment: Fragment) -> Result<JsValue, JsError> {
             mime_codec,
             width,
             height,
+            sound,
         } => {
             set(&object, "kind", &"init".into())?;
             set(&object, "data", &copy_out(&data))?;
             set(&object, "mimeCodec", &mime_codec.into())?;
             set(&object, "width", &(width as f64).into())?;
             set(&object, "height", &(height as f64).into())?;
+            set(&object, "sound", &to_js_sound_init(sound)?)?;
         }
         Fragment::Media {
             data,
@@ -530,6 +599,7 @@ fn to_js_fragment(fragment: Fragment) -> Result<JsValue, JsError> {
             video_samples,
             audio_samples,
             scans,
+            sound,
         } => {
             set(&object, "kind", &"media".into())?;
             set(&object, "data", &copy_out(&data))?;
@@ -551,6 +621,11 @@ fn to_js_fragment(fragment: Fragment) -> Result<JsValue, JsError> {
                 js_scans.set(index as u32, item.into());
             }
             set(&object, "scans", &js_scans.into())?;
+            set(
+                &object,
+                "sound",
+                &sound.map_or(JsValue::NULL, |sound| copy_out(&sound)),
+            )?;
         }
         Fragment::PrivateStream {
             stream_id,
@@ -569,6 +644,24 @@ fn to_js_fragment(fragment: Fragment) -> Result<JsValue, JsError> {
             )?;
         }
     }
+    Ok(object.into())
+}
+
+fn to_js_sound_init(init: Option<SoundInit>) -> Result<JsValue, JsError> {
+    let Some(init) = init else {
+        return Ok(JsValue::NULL);
+    };
+    let object = Object::new();
+    set(&object, "data", &copy_out(&init.data))?;
+    set(&object, "mimeCodec", &init.mime_codec.into())?;
+    Ok(object.into())
+}
+
+fn to_js_sound_segment(segment: SoundSegment) -> Result<JsValue, JsError> {
+    let object = Object::new();
+    set(&object, "init", &to_js_sound_init(segment.init)?)?;
+    set(&object, "data", &copy_out(&segment.data))?;
+    set(&object, "start", &segment.start.into())?;
     Ok(object.into())
 }
 

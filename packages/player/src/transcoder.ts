@@ -13,11 +13,12 @@ import init, {
   type AudioStream,
   type Fragment,
   type Progress,
+  type SoundSegment,
 } from "../wasm/mpeg2toh264_wasm.js";
 import type { PicturePool } from "./pool.js";
 import type { Stats } from "./protocol.js";
 
-export type { AudioStream, Fragment };
+export type { AudioStream, Fragment, SoundSegment };
 
 /** Where the `.wasm` sits relative to this module, when no caller says. */
 const DEFAULT_WASM_URL = new URL(
@@ -129,6 +130,7 @@ export class Transcoder {
       passthrough,
       openGopRecovery,
       zeroAtFirstVideo,
+      true,
     );
   }
 
@@ -166,16 +168,24 @@ export class Transcoder {
   }
 
   /**
-   * Take the sound from another of the service's streams, from the next
-   * fragment on. What is already converted keeps the sound it was made with.
+   * Take the sound from another of the service's streams, or from the other
+   * channel of a dual-mono one, in what is already converted as well as in what
+   * is to come.
+   *
+   * Null leaves that half of the choice as it is. What comes back belongs in
+   * the sound's buffer, which reaches back to `from`, after everything handed
+   * out before it. Not while a `push` or a `finish` is under way.
    */
-  selectAudio(pid: number): void {
-    this.#session.selectAudio(pid);
-  }
-
-  /** The same within a dual-mono stream, where the choice is the other channel. */
-  selectDualMono(sub: boolean): void {
-    this.#session.selectDualMono(sub);
+  replaceAudio(
+    pid: number | null,
+    dualMonoSub: boolean | null,
+    from: number,
+  ): SoundSegment[] {
+    return this.#session.replaceAudio(
+      pid ?? undefined,
+      dualMonoSub ?? undefined,
+      from,
+    );
   }
 
   /**
@@ -294,6 +304,6 @@ export class Transcoder {
  * The fragment's bytes are a copy wasm-bindgen made for us, so no one else
  * holds the buffer: it can be transferred rather than copied a second time.
  */
-export function detach(fragment: Fragment): ArrayBuffer {
+export function detach(fragment: { data: Uint8Array }): ArrayBuffer {
   return fragment.data.buffer as ArrayBuffer;
 }

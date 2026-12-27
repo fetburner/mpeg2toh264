@@ -23,7 +23,9 @@ import {
   type Command,
   type LoadCommand,
   type Notification,
+  type Opening,
   type Services,
+  type SoundReplacement,
   type TimingMark,
 } from "./protocol.js";
 import { defaultPoolSize, PicturePool } from "./pool.js";
@@ -203,16 +205,34 @@ class RemoteSink implements FragmentSink {
     return flow.wait();
   }
 
-  open(mimeCodec: string, data: ArrayBuffer): Promise<void> {
+  open(picture: Opening, sound: Opening | null): Promise<void> {
     // The page answers a successful open by opening the flow, and a failed one
     // by stopping the load, which abandons the gate.
     flow.set(false);
-    post({ type: "open", id: this.#id, mimeCodec, data }, [data]);
+    post(
+      { type: "open", id: this.#id, picture, sound },
+      sound ? [picture.data, sound.data] : [picture.data],
+    );
     return flow.wait();
   }
 
-  push(data: ArrayBuffer, start: number, randomAccess: boolean): void {
-    post({ type: "fragment", id: this.#id, data, start, randomAccess }, [data]);
+  push(
+    picture: ArrayBuffer | null,
+    sound: ArrayBuffer | null,
+    start: number,
+    randomAccess: boolean,
+  ): void {
+    post(
+      { type: "fragment", id: this.#id, picture, sound, start, randomAccess },
+      [picture, sound].filter((data) => data !== null),
+    );
+  }
+
+  replaceSound(segments: SoundReplacement[]): void {
+    post(
+      { type: "replace-sound", id: this.#id, segments },
+      segments.flatMap(({ init, data }) => (init ? [init.data, data] : [data])),
+    );
   }
 
   reset(): void {
@@ -242,6 +262,7 @@ function createWorkerSink(command: LoadCommand): MseSink {
     maxAheadSeconds: command.maxAheadSeconds,
     keepBehindSeconds: command.keepBehindSeconds,
     seek: (time) => post({ type: "seek", id, time }),
+    onSoundReplaced: () => post({ type: "sound-replaced", id }),
     onMark: (name) => mark(id, name),
     onBlocked: (blocked) => post({ type: "blocked", id, blocked }),
     onError: (error) => post({ type: "error", id, message: error.message }),
@@ -300,6 +321,16 @@ class Playback {
    */
   #audioPid: number | null = null;
   #dualMonoSub = false;
+  /**
+   * Whether the session is in the middle of a slice of input, which is no time
+   * to go back over its sound: the unit being converted has some of it set
+   * aside, and what has come out of the session has yet to reach the sink.
+   */
+  #converting = false;
+  /** How far back a change of sound goes that is waiting for that to be over. */
+  #soundOwedFrom: number | null = null;
+  /** Whether this leg has converted the input to its end and closed the sink. */
+  #ended = false;
   #waitingMs = 0;
 
   #totalBytes: number | null = null;
@@ -683,6 +714,9 @@ class Playback {
     this.#transcoder?.free();
     this.#transcoder = null;
     this.#private = [];
+    this.#converting = false;
+    this.#soundOwedFrom = null;
+    this.#ended = false;
     return ++this.#legNumber;
   }
 
@@ -737,9 +771,8 @@ class Playback {
       );
       converter.usePool(this.#pool);
       // A PID the program map has yet to name is remembered until it does, so
-      // this can go in before a byte has been read.
-      if (this.#audioPid !== null) converter.selectAudio(this.#audioPid);
-      if (this.#dualMonoSub) converter.selectDualMono(true);
+      // this can go in before a byte has been read, and gives nothing back.
+      converter.replaceAudio(this.#audioPid, this.#dualMonoSub, 0);
       converter.setAudioGain(
         this.#command.audioGainSteps,
         this.#command.surroundAudioGainSteps,
@@ -902,6 +935,7 @@ class Playback {
       queuedBytes -= chunk.byteLength;
       available.set(chunks.length > 0 || ended);
       if (queuedBytes <= INPUT_QUEUE_LOW_WATER_BYTES) refill.set(true);
+      this.#converting = true;
       const fragments = await converter.push(chunk);
       if (!this.#running(leg)) return;
       this.#learnRestarts(source.offset, fragments);
@@ -916,21 +950,25 @@ class Playback {
       }
       this.#place(converter);
       if (!(await this.#deliver(leg, fragments))) return;
+      this.#settleSound();
       this.#report(converter);
     }
     await reading;
     if (readError) throw readError;
+    this.#converting = true;
     const final = await converter.finish();
     if (!this.#running(leg)) return;
     this.#learnRestarts(source.offset, final);
     this.#place(converter);
     if (!(await this.#deliver(leg, final))) return;
+    this.#settleSound();
     this.#report(converter);
+    this.#ended = true;
     await this.#sink.finish();
     if (!this.#running(leg)) return;
+    // The session is kept: what it converted last is still to be played, and
+    // with another sound if a viewer asks for one.
     post({ type: "completed", id });
-    converter.free();
-    this.#transcoder = null;
   }
 
   /**
@@ -945,7 +983,8 @@ class Playback {
       if (
         this.#command.encodedVideo &&
         this.#command.sink === "worker" &&
-        (fragment.kind === "init" || fragment.kind === "media")
+        (fragment.kind === "init" || fragment.kind === "media") &&
+        fragment.data.byteLength > 0
       ) {
         const data = fragment.data.slice().buffer;
         post({ type: "video-data", id: this.#command.id, data }, [data]);
@@ -956,6 +995,7 @@ class Playback {
           .find((item) => item.kind === "media");
         if (!media)
           throw new Error("an initialization segment has no media behind it");
+        const sound = fragment.sound && opening(fragment.sound);
         post({
           type: "video-config",
           id: this.#command.id,
@@ -963,14 +1003,16 @@ class Playback {
           height: fragment.height,
           start: media.start,
         });
-        await this.#sink.open(fragment.mimeCodec, detach(fragment));
+        await this.#sink.open(opening(fragment), sound);
         if (!this.#running(leg)) return false;
         mark(this.#command.id, "opened");
         post({ type: "opened", id: this.#command.id });
       } else if (fragment.kind === "media") {
         post({ type: "scans", id: this.#command.id, scans: fragment.scans });
+        const { sound } = fragment;
         this.#sink.push(
-          detach(fragment),
+          fragment.data.byteLength > 0 ? detach(fragment) : null,
+          sound && detach({ data: sound }),
           fragment.start,
           fragment.randomAccess,
         );
@@ -1076,24 +1118,45 @@ class Playback {
   }
 
   /**
-   * Take the sound from somewhere else from here on.
+   * Take the sound from somewhere else, in what is buffered as well as in what
+   * is still to be converted, from as far back as `from`.
    *
-   * Nothing already converted is revisited: the fragments carrying the old
-   * sound are in the buffer and being played, so what a viewer hears is the
-   * change arriving when the playhead reaches what is being converted now.
-   * Emptying the buffer to make it immediate would cost the picture as well.
+   * Only the sound is gone back over. It has a `SourceBuffer` of its own, and
+   * the sounds a programme carries are read side by side and kept, so nothing
+   * is fetched again and the picture is not touched.
    */
-  selectAudio(pid: number | null, dualMonoSub: boolean | null): void {
-    if (pid !== null) {
-      this.#audioPid = pid;
-      this.#transcoder?.selectAudio(pid);
+  selectAudio(
+    pid: number | null,
+    dualMonoSub: boolean | null,
+    from: number,
+  ): void {
+    if (pid !== null) this.#audioPid = pid;
+    if (dualMonoSub !== null) this.#dualMonoSub = dualMonoSub;
+    // The next leg opens with what was chosen.
+    if (!this.#transcoder) return;
+    this.#soundOwedFrom = Math.min(this.#soundOwedFrom ?? from, from);
+    if (!this.#converting) this.#settleSound();
+  }
+
+  /** The session is between slices of input: put right the sound it owes. */
+  #settleSound(): void {
+    this.#converting = false;
+    const from = this.#soundOwedFrom;
+    const converter = this.#transcoder;
+    if (from === null || !converter) return;
+    this.#soundOwedFrom = null;
+    const segments = converter
+      .replaceAudio(this.#audioPid, this.#dualMonoSub, from)
+      .map(({ init, data }) => ({
+        init: init && opening(init),
+        data: detach({ data }),
+      }));
+    if (segments.length > 0) {
+      this.#sink.replaceSound(segments);
+      // Appending opens a stream that had been ended.
+      if (this.#ended) void this.#sink.finish();
     }
-    if (dualMonoSub !== null) {
-      this.#dualMonoSub = dualMonoSub;
-      this.#transcoder?.selectDualMono(dualMonoSub);
-    }
-    if (this.#transcoder)
-      this.#announceAudio(this.#command.id, this.#transcoder);
+    this.#announceAudio(this.#command.id, converter);
   }
 
   #report(converter: Transcoder): void {
@@ -1106,6 +1169,11 @@ class Playback {
     this.#waitingMs = 0;
     post({ type: "stats", id: this.#command.id, stats });
   }
+}
+
+/** What opens a `SourceBuffer`, out of the segment that describes it. */
+function opening(init: { mimeCodec: string; data: Uint8Array }): Opening {
+  return { mimeCodec: init.mimeCodec, data: detach(init) };
 }
 
 /**
@@ -1165,7 +1233,7 @@ self.onmessage = (event: MessageEvent<Command>) => {
       void playback?.seek(command.time);
       break;
     case "audio":
-      playback?.selectAudio(command.pid, command.dualMonoSub);
+      playback?.selectAudio(command.pid, command.dualMonoSub, command.from);
       break;
   }
 };

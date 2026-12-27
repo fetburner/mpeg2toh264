@@ -222,21 +222,34 @@ export type Command =
   /** Whether to keep following an input that is still growing. */
   | { type: "follow"; id: number; follow: boolean }
   /**
-   * Take the sound from somewhere else from here on: another of the service's
-   * streams, or the other service of a dual-mono one. Either may be left
-   * unset, which leaves that half of the choice alone.
+   * Take the sound from somewhere else: another of the service's streams, or
+   * the other service of a dual-mono one. Either may be left unset, which
+   * leaves that half of the choice alone.
    *
-   * Only from here on. What is already converted is in the buffer and being
-   * played, and this does not go back over it -- so how soon a viewer hears
-   * the change is how far ahead of the playhead the conversion has run.
+   * What is already converted is gone back over, from `from` on, which is how
+   * far back the buffer reaches in seconds. So a viewer hears the change at the
+   * playhead rather than where the conversion had got to.
    */
   | {
       type: "audio";
       id: number;
       pid: number | null;
       dualMonoSub: boolean | null;
+      from: number;
     }
   | { type: "stop"; id: number };
+
+/** What a `SourceBuffer` is opened with, or told of a change by. */
+export interface Opening {
+  mimeCodec: string;
+  data: ArrayBuffer;
+}
+
+/** Sound that takes the place of what was at the same times. */
+export interface SoundReplacement {
+  init: Opening | null;
+  data: ArrayBuffer;
+}
 
 export type Notification =
   | {
@@ -250,8 +263,8 @@ export type Notification =
        */
       managed: boolean;
     }
-  /** Open a `SourceBuffer` and append this. Main-sink loads only. */
-  | { type: "open"; id: number; mimeCodec: string; data: ArrayBuffer }
+  /** Open a `SourceBuffer` for each and append these. Main-sink loads only. */
+  | { type: "open"; id: number; picture: Opening; sound: Opening | null }
   | { type: "video-data"; id: number; data: ArrayBuffer | null }
   | {
       type: "video-config";
@@ -264,10 +277,15 @@ export type Notification =
   | {
       type: "fragment";
       id: number;
-      data: ArrayBuffer;
+      picture: ArrayBuffer | null;
+      sound: ArrayBuffer | null;
       start: number;
       randomAccess: boolean;
     }
+  /** Append these to the sound's buffer, over what is there. The same loads. */
+  | { type: "replace-sound"; id: number; segments: SoundReplacement[] }
+  /** The sound chosen is in the buffer in place of the old. Worker-sink loads only. */
+  | { type: "sound-replaced"; id: number }
   /** The source is attached and the first bytes are in: the load is playable. */
   | { type: "opened"; id: number }
   /**

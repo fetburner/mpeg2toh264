@@ -1013,6 +1013,7 @@ fn emits_one_initialization_segment_then_media() {
         mime_codec,
         width,
         height,
+        ..
     } = init[0]
     else {
         unreachable!()
