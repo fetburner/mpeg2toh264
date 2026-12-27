@@ -353,8 +353,9 @@ export class Mpeg2TsPlayer extends EventTarget {
   /** How often playback has run dry since the last seek; see #onSoundReplaced. */
   #dryRuns = 0;
   /**
-   * Whether the seek behind that read landed in the media it throws away, and
-   * so has to be made again once the read's own media is in. See #onFirstMedia.
+   * Whether the seek behind that read may have landed in the media it throws
+   * away, and so has to be made again once the read's own media is in. See
+   * #landAgain.
    */
   #seekAgain = false;
   /** Source video properties indexed by presentation time. */
@@ -386,6 +387,7 @@ export class Mpeg2TsPlayer extends EventTarget {
           : "main"
         : preference;
     this.video.addEventListener("seeking", this.#onSeeking);
+    this.video.addEventListener("seeked", this.#onSeeked);
     for (const name of TIMED_EVENTS)
       this.video.addEventListener(name, this.#onTimedEvent);
     if (options.deinterlace) this.deinterlace = true;
@@ -664,6 +666,7 @@ export class Mpeg2TsPlayer extends EventTarget {
     this.stop();
     this.#destroyed = true;
     this.video.removeEventListener("seeking", this.#onSeeking);
+    this.video.removeEventListener("seeked", this.#onSeeked);
     for (const name of TIMED_EVENTS)
       this.video.removeEventListener(name, this.#onTimedEvent);
     this.#deinterlacer?.destroy();
@@ -966,9 +969,13 @@ export class Mpeg2TsPlayer extends EventTarget {
     if (this.#state === "idle" || this.#state === "error") return;
     const time = this.video.currentTime;
     const buffered = this.#isBuffered(time);
-    if (buffered && !this.#rereading) return;
+    if (buffered && !this.#rereading) {
+      // A seek inside media that stays is a fresh one to all of it.
+      this.#seekAgain = false;
+      return;
+    }
     this.#rereading = true;
-    this.#seekAgain = buffered;
+    this.#seekAgain = true;
     this.#setState("seeking");
     this.#clearVideoTimeline();
     // A load that had run to the end stopped reporting the playhead, and the
@@ -986,22 +993,38 @@ export class Mpeg2TsPlayer extends EventTarget {
    * buffer is the read's own.
    *
    * A playhead before the media moves to where it begins; see
-   * MseSink#startAtMedia. A seek that landed in the media the read threw away
-   * is made again. Chrome 158 leaves a seek whose media was removed midway in
-   * `seeking`, even once the same media is appended again, while a new seek to
-   * the same time completes (measured by smoke/seek-during-seek.mjs in
-   * Rokuban). Only once the time is buffered: otherwise #onSeeking would read
-   * again.
+   * MseSink#startAtMedia.
    */
   #onFirstMedia(time: number): void {
     this.#rereading = false;
-    const seekAgain = this.#seekAgain;
-    this.#seekAgain = false;
-    const currentTime = this.video.currentTime;
-    if (currentTime < time) this.video.currentTime = time;
-    else if (seekAgain && this.video.seeking && this.#isBuffered(currentTime))
-      this.video.currentTime = currentTime;
+    if (this.video.currentTime < time) this.video.currentTime = time;
+    else this.#landAgain();
   }
+
+  /**
+   * Make the seek a read was for again, now that the read's own media is there
+   * to land in.
+   *
+   * The conversion goes on filling the buffer until the read begins, and may
+   * have reached the time the viewer asked for by then. Chrome 158 loses its
+   * place when media is removed from under it: a seek still under way stays in
+   * `seeking`, and one that had landed plays the few frames it had decoded and
+   * waits, however much is appended again. A new seek to the same time goes
+   * through (measured by smoke/seek-during-seek.mjs in Rokuban). Only once the
+   * time is buffered, though: otherwise #onSeeking would read again.
+   */
+  #landAgain(): void {
+    if (!this.#seekAgain || this.#rereading) return;
+    const { currentTime } = this.video;
+    if (!this.#isBuffered(currentTime)) return;
+    this.#seekAgain = false;
+    this.video.currentTime = currentTime;
+  }
+
+  /** A seek that lands once the read's own media is in has landed for good. */
+  #onSeeked = (): void => {
+    if (!this.#rereading) this.#seekAgain = false;
+  };
 
   /**
    * Have the browser let go of the sound it has taken out of the buffer, where
@@ -1101,6 +1124,7 @@ export class Mpeg2TsPlayer extends EventTarget {
    * when playback stalls, which is when eviction matters most.
    */
   #reportPlayhead = (): void => {
+    this.#landAgain();
     const currentTime = this.video.currentTime;
     if (this.#sinkKind === "main") this.#sink?.setCurrentTime(currentTime);
     else
