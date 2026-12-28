@@ -7,7 +7,11 @@
  * and reading it, go through `seek` and `setCurrentTime` -- so the same buffer
  * management runs whether MSE is on the page or in the worker.
  */
-import { QUEUE_HIGH_WATER_FRAGMENTS } from "./protocol.js";
+import {
+  QUEUE_HIGH_WATER_FRAGMENTS,
+  type Opening,
+  type SoundReplacement,
+} from "./protocol.js";
 
 /**
  * How far short of a restart point a removal stops, in seconds.
@@ -117,9 +121,20 @@ export function requiresManagedMediaSource(): boolean {
 export interface FragmentSink {
   /** Resolves once there is room for more fragments. */
   ready(): Promise<void>;
-  /** Take the initialization segment and open the stream for `mimeCodec`. */
-  open(mimeCodec: string, data: ArrayBuffer): Promise<void>;
-  push(data: ArrayBuffer, start: number, randomAccess: boolean): void;
+  /** Take the initialization segments and open the stream for them. */
+  open(picture: Opening, sound: Opening | null): Promise<void>;
+  /** Either is null where the fragment has none of it. */
+  push(
+    picture: ArrayBuffer | null,
+    sound: ArrayBuffer | null,
+    start: number,
+    randomAccess: boolean,
+  ): void;
+  /**
+   * Put these where the sound at the same times is, whether it has been
+   * appended or is still on its way.
+   */
+  replaceSound(segments: SoundReplacement[]): void;
   /**
    * Throw away everything buffered and everything queued, and expect the
    * fragments after this to belong somewhere else on the timeline.
@@ -181,6 +196,8 @@ export interface MseSinkOptions {
   keepBehindSeconds: number;
   /** Move the playhead, which only whoever holds the media element can do. */
   seek(time: number): void;
+  /** The sound given to `replaceSound` is in the buffer, all of it. */
+  onSoundReplaced?(): void;
   /** Whether there is room for more fragments. */
   onReadyChange?(ready: boolean): void;
   /** Whether the media buffer is full and conversion has to wait. */
@@ -196,8 +213,14 @@ export interface MseSinkOptions {
 
 interface Pending {
   data: ArrayBuffer;
-  /** The initialization segment buffers no media, so it places no playhead. */
-  init: boolean;
+  /**
+   * What an initialization segment is for, which the `SourceBuffer` is changed
+   * to if it is not what it was opened with. Null for media: an initialization
+   * segment buffers none, so it places no playhead.
+   */
+  mimeCodec: string | null;
+  /** Whether this is the last of the sound one `replaceSound` was given. */
+  replaced?: boolean;
 }
 
 type Operation =
@@ -206,6 +229,37 @@ type Operation =
   | { type: "append"; pending: Pending; epoch: number }
   | { type: "remove" | "clear" };
 
+/** One `SourceBuffer`, and what is waiting to be done to it. */
+class Track {
+  operation: Operation | null = null;
+  queue: Pending[] = [];
+  /** Whether the browser last refused an append for want of room. */
+  full = false;
+  /** Whether everything buffered is waiting to be thrown away; see `reset`. */
+  clearing = false;
+  /** Up to where what is buffered is waiting to be; see MseSink#evict. */
+  removeEnd: number | null = null;
+
+  constructor(
+    readonly sourceBuffer: SourceBuffer,
+    /** What the `SourceBuffer` was opened with, or last changed to. */
+    public mimeCodec: string,
+  ) {}
+
+  get busy(): boolean {
+    return this.operation !== null || this.sourceBuffer.updating;
+  }
+}
+
+/**
+ * The picture and the sound each go into a `SourceBuffer` of their own.
+ *
+ * One that holds both takes what is appended to it as a single run of the
+ * timeline, so laying other sound over what is buffered would go back over the
+ * picture too: Chrome removes what it held of that from there on, and playback
+ * stands still until the conversion catches up. In a buffer of its own the
+ * sound can be replaced a frame at a time with the picture playing on.
+ */
 export class MseSink implements FragmentSink {
   /**
    * Made in the constructor rather than in `open`, because a caller needs
@@ -226,15 +280,8 @@ export class MseSink implements FragmentSink {
   readonly #class: MediaSourceConstructor;
   readonly #options: MseSinkOptions;
   readonly #opened: Promise<void>;
-  #sourceBuffer: SourceBuffer | null = null;
-  /** What the `SourceBuffer` was opened with, or last changed to. */
-  #mimeCodec = "";
-  /** A codec to move the `SourceBuffer` to before the next append. */
-  #retype: string | null = null;
-  #queue: Pending[] = [];
-  #queuedBytes = 0;
-  #operation: Operation | null = null;
-  #quotaBlocked = false;
+  #picture: Track | null = null;
+  #sound: Track | null = null;
   /**
    * Whether a managed source wants data at the moment.
    *
@@ -247,8 +294,6 @@ export class MseSink implements FragmentSink {
   #streaming = true;
   /** The last thing said about there being no room, so it is said once. */
   #blocked = false;
-  /** Whether everything buffered is waiting to be thrown away; see `reset`. */
-  #clearing = false;
   /** Which stretch of timeline is being filled. Bumped by every `reset`. */
   #epoch = 0;
   /** A duration to put on the MediaSource as soon as it will take one. */
@@ -297,33 +342,60 @@ export class MseSink implements FragmentSink {
    * Open the stream, or -- for the initialization segment a seek brings with
    * it -- re-open the one already running.
    */
-  async open(mimeCodec: string, data: ArrayBuffer): Promise<void> {
-    if (!this.#class.isTypeSupported(mimeCodec))
-      throw new Error(`unsupported codec: ${mimeCodec}`);
+  async open(picture: Opening, sound: Opening | null): Promise<void> {
+    for (const opening of sound ? [picture, sound] : [picture]) {
+      if (!this.#class.isTypeSupported(opening.mimeCodec))
+        throw new Error(`unsupported codec: ${opening.mimeCodec}`);
+    }
     await this.#opened;
     if (this.#closed) return;
-    if (!this.#sourceBuffer) {
-      const sourceBuffer = this.mediaSource.addSourceBuffer(mimeCodec);
-      sourceBuffer.mode = "segments";
-      sourceBuffer.addEventListener("updateend", this.#onUpdateEnd);
-      sourceBuffer.addEventListener("error", this.#onSourceBufferError);
-      this.#sourceBuffer = sourceBuffer;
-      this.#mimeCodec = mimeCodec;
-    } else if (mimeCodec !== this.#mimeCodec) {
-      // Resuming elsewhere in the same file can turn up a different profile,
-      // and only changeType lets a SourceBuffer accept one. It cannot run
-      // while an append is in flight, so it waits with the segment it belongs
-      // to; see #pump.
-      this.#retype = mimeCodec;
-    }
-    this.#enqueue({ data, init: true });
+    // Both before anything is appended to either: a MediaSource takes no more
+    // of them once it knows what it is playing.
+    this.#picture ??= this.#addTrack(picture.mimeCodec);
+    if (sound) this.#sound ??= this.#addTrack(sound.mimeCodec);
+    this.#picture.queue.push(picture);
+    if (sound) this.#sound!.queue.push(sound);
     this.#applyDuration();
+    this.#advance();
   }
 
-  push(data: ArrayBuffer, start: number, randomAccess: boolean): void {
+  push(
+    picture: ArrayBuffer | null,
+    sound: ArrayBuffer | null,
+    start: number,
+    randomAccess: boolean,
+  ): void {
     if (this.#closed) return;
     if (randomAccess) this.#randomAccessPoints.push(start);
-    this.#enqueue({ data, init: false });
+    if (picture) this.#picture?.queue.push({ data: picture, mimeCodec: null });
+    if (sound) this.#sound?.queue.push({ data: sound, mimeCodec: null });
+    this.#advance();
+  }
+
+  replaceSound(segments: SoundReplacement[]): void {
+    if (this.#closed || !this.#sound) return;
+    segments.forEach(({ init, data }, index) => {
+      if (init) this.#sound?.queue.push(init);
+      this.#sound?.queue.push({
+        data,
+        mimeCodec: null,
+        replaced: index === segments.length - 1,
+      });
+    });
+    this.#advance();
+  }
+
+  #addTrack(mimeCodec: string): Track {
+    const sourceBuffer = this.mediaSource.addSourceBuffer(mimeCodec);
+    sourceBuffer.mode = "segments";
+    const track = new Track(sourceBuffer, mimeCodec);
+    sourceBuffer.addEventListener("updateend", () => this.#onUpdateEnd(track));
+    sourceBuffer.addEventListener("error", this.#onSourceBufferError);
+    return track;
+  }
+
+  get #tracks(): Track[] {
+    return [this.#picture, this.#sound].filter((track) => track !== null);
   }
 
   /**
@@ -349,30 +421,31 @@ export class MseSink implements FragmentSink {
   reset(): void {
     if (this.#closed) return;
     this.#epoch++;
-    this.#queue = [];
-    this.#queuedBytes = 0;
     this.#randomAccessPoints = [];
     this.#playheadPlaced = false;
     this.#ending = false;
-    this.#quotaBlocked = false;
+    for (const track of this.#tracks) {
+      track.queue = [];
+      track.full = false;
+      track.removeEnd = null;
+      track.clearing = true;
+    }
     this.#updateBlocked();
-    if (this.#sourceBuffer) this.#clearing = true;
     // Whoever was waiting on the drain is waiting for a stream that is not
     // being ended after all.
     this.#settleDrain(true);
-    this.#updateRoom();
-    this.#pump();
+    this.#advance();
   }
 
   async finish(): Promise<void> {
     this.#ending = true;
     // Nothing was ever opened, so there is nothing to drain and no stream to
     // end -- an input we could make no track out of takes this path.
-    if (this.#closed || !this.#sourceBuffer) return;
+    if (this.#closed || !this.#picture) return;
     const epoch = this.#epoch;
     await new Promise<void>((resolve) => {
       this.#drained.push(resolve);
-      this.#pump();
+      this.#advance();
     });
     // A seek during the drain releases this without the queue having emptied,
     // and what follows is a stream that is not ending after all.
@@ -393,11 +466,8 @@ export class MseSink implements FragmentSink {
         this.#onEndStreaming,
       );
     }
-    this.#sourceBuffer?.removeEventListener("updateend", this.#onUpdateEnd);
-    this.#sourceBuffer?.removeEventListener("error", this.#onSourceBufferError);
-    this.#sourceBuffer = null;
-    this.#queue = [];
-    this.#queuedBytes = 0;
+    this.#picture = null;
+    this.#sound = null;
     this.#randomAccessPoints = [];
     this.#room.abandon();
     this.#settleDrain(true);
@@ -407,66 +477,72 @@ export class MseSink implements FragmentSink {
   setCurrentTime(time: number): void {
     this.#currentTime = time;
     this.#evict();
-    this.#updateRoom();
-    this.#pump();
+    this.#advance();
   }
 
-  #enqueue(pending: Pending): void {
-    this.#queue.push(pending);
-    this.#queuedBytes += pending.data.byteLength;
+  /** Start whatever can be started, and say whether there is room for more. */
+  #advance(): void {
     this.#updateRoom();
-    this.#pump();
+    for (const track of this.#tracks) this.#pump(track);
+    this.#settleDrain(false);
   }
 
-  #pump(): void {
-    const sourceBuffer = this.#sourceBuffer;
-    if (
-      this.#closed ||
-      !sourceBuffer ||
-      sourceBuffer.updating ||
-      this.#operation
-    )
-      return;
+  #pump(track: Track): void {
+    if (this.#closed || track.busy) return;
+    // A duration can only be put on while neither buffer is at work, and with
+    // two of them there would always be one. So nothing new is started while
+    // one waits.
+    if (this.#pendingDuration !== null && this.#takesDuration()) {
+      this.#applyDuration();
+      if (this.#pendingDuration !== null) return;
+    }
+    const { sourceBuffer } = track;
     // Emptying the buffer comes before anything queued behind it, and settles
     // the quota on its own.
-    if (this.#clearing) {
-      this.#operation = { type: "clear" };
+    if (track.clearing) {
+      track.operation = { type: "clear" };
       try {
         sourceBuffer.remove(0, Number.POSITIVE_INFINITY);
       } catch (error) {
-        this.#operation = null;
-        this.#clearing = false;
+        track.operation = null;
+        track.clearing = false;
         this.#fail(error);
       }
       return;
     }
-    if (this.#quotaBlocked) return;
-    const next = this.#queue[0];
-    if (!next) {
-      this.#settleDrain(false);
+    if (track.removeEnd !== null) {
+      const end = track.removeEnd;
+      track.removeEnd = null;
+      track.operation = { type: "remove" };
+      sourceBuffer.remove(0, end);
       return;
     }
-    if (this.#retype !== null) {
-      const mimeCodec = this.#retype;
-      this.#retype = null;
+    if (track.full) return;
+    const next = track.queue[0];
+    if (!next) return;
+    if (next.mimeCodec !== null && next.mimeCodec !== track.mimeCodec) {
+      // Resuming elsewhere in the same file can turn up a different profile,
+      // and only changeType lets a SourceBuffer accept one. It cannot run
+      // while an append is in flight, so it waits for the segment it belongs
+      // to.
       try {
-        sourceBuffer.changeType(mimeCodec);
-        this.#mimeCodec = mimeCodec;
+        sourceBuffer.changeType(next.mimeCodec);
+        track.mimeCodec = next.mimeCodec;
       } catch (error) {
         this.#fail(error);
         return;
       }
     }
-    this.#operation = { type: "append", pending: next, epoch: this.#epoch };
+    track.operation = { type: "append", pending: next, epoch: this.#epoch };
     try {
       sourceBuffer.appendBuffer(next.data);
     } catch (error) {
-      this.#operation = null;
+      track.operation = null;
       if (
         error instanceof DOMException &&
         error.name === "QuotaExceededError"
       ) {
-        this.#quotaBlocked = true;
+        track.full = true;
         this.#updateRoom();
         this.#updateBlocked();
         // Try at once rather than waiting for playback to raise an event: if
@@ -476,29 +552,29 @@ export class MseSink implements FragmentSink {
     }
   }
 
-  #onUpdateEnd = (): void => {
-    const operation = this.#operation;
+  #onUpdateEnd(track: Track): void {
+    if (this.#closed) return;
+    const { operation } = track;
+    track.operation = null;
     if (operation?.type === "append") {
       if (
         operation.epoch === this.#epoch &&
-        this.#queue[0] === operation.pending
+        track.queue[0] === operation.pending
       ) {
-        const appended = this.#queue.shift()!;
-        this.#queuedBytes -= appended.data.byteLength;
-        if (!appended.init) this.#startAtMedia();
+        track.queue.shift();
+        if (operation.pending.mimeCodec === null) this.#startAtMedia();
+        if (operation.pending.replaced) this.#options.onSoundReplaced?.();
       }
     } else if (operation?.type === "remove") {
-      this.#quotaBlocked = false;
+      track.full = false;
       this.#updateBlocked();
     } else if (operation?.type === "clear") {
-      this.#clearing = false;
+      track.clearing = false;
     }
-    this.#operation = null;
     this.#applyDuration();
     this.#evict();
-    this.#updateRoom();
-    this.#pump();
-  };
+    this.#advance();
+  }
 
   /**
    * The managed source asking for data again, which is the only thing that
@@ -525,6 +601,7 @@ export class MseSink implements FragmentSink {
   };
 
   #onSourceBufferError = (): void => {
+    if (this.#closed) return;
     this.#fail(new Error("the SourceBuffer rejected what was appended"));
   };
 
@@ -541,11 +618,26 @@ export class MseSink implements FragmentSink {
    * data that is not coming.
    */
   #startAtMedia(): void {
-    const buffered = this.#sourceBuffer?.buffered;
-    if (this.#playheadPlaced || !buffered || buffered.length === 0) return;
+    const start = this.#buffered()?.start;
+    if (this.#playheadPlaced || start === undefined) return;
     this.#playheadPlaced = true;
     this.#options.onMark?.("appended");
-    this.#options.seek(buffered.start(0));
+    this.#options.seek(start);
+  }
+
+  /** The ends of what is there of every track, as the media element has it. */
+  #buffered(): { start: number; end: number } | null {
+    let start = 0;
+    let end = Number.POSITIVE_INFINITY;
+    for (const { sourceBuffer } of this.#tracks) {
+      const { buffered } = sourceBuffer;
+      if (buffered.length === 0) return null;
+      start = Math.max(start, buffered.start(0));
+      end = Math.min(end, buffered.end(buffered.length - 1));
+    }
+    return start < end && end < Number.POSITIVE_INFINITY
+      ? { start, end }
+      : null;
   }
 
   /**
@@ -558,18 +650,24 @@ export class MseSink implements FragmentSink {
    */
   #applyDuration(): void {
     const duration = this.#pendingDuration;
-    if (duration === null || this.#closed) return;
-    if (this.mediaSource.readyState !== "open") return;
-    if (this.#operation || this.#sourceBuffer?.updating) return;
-    const buffered = this.#sourceBuffer?.buffered;
-    const end =
-      buffered && buffered.length > 0 ? buffered.end(buffered.length - 1) : 0;
+    if (duration === null || !this.#takesDuration()) return;
+    if (this.#tracks.some((track) => track.busy)) return;
+    let end = 0;
+    for (const { sourceBuffer } of this.#tracks) {
+      const { buffered } = sourceBuffer;
+      if (buffered.length > 0)
+        end = Math.max(end, buffered.end(buffered.length - 1));
+    }
     this.#pendingDuration = null;
     try {
       this.mediaSource.duration = Math.max(duration, end);
     } catch (error) {
       this.#fail(error);
     }
+  }
+
+  #takesDuration(): boolean {
+    return !this.#closed && this.mediaSource.readyState === "open";
   }
 
   /**
@@ -582,15 +680,18 @@ export class MseSink implements FragmentSink {
    * only be another chance to remove the wrong thing.
    */
   #evict(): void {
-    const sourceBuffer = this.#sourceBuffer;
+    const tracks = this.#tracks;
+    if (!tracks.some((track) => track.full)) return;
+    // Room is already being made, or everything is about to go.
     if (
-      !this.#quotaBlocked ||
-      !sourceBuffer ||
-      sourceBuffer.updating ||
-      this.#operation
+      tracks.some(
+        (track) =>
+          track.clearing ||
+          track.removeEnd !== null ||
+          track.operation?.type === "remove",
+      )
     )
       return;
-    if (this.#clearing || sourceBuffer.buffered.length === 0) return;
     // Removing a range takes the frames after it as well, up to the next random
     // access point, so that nothing is left behind depending on what went away.
     // Restart points here are several times further apart than the margin kept
@@ -613,24 +714,31 @@ export class MseSink implements FragmentSink {
     ) {
       this.#randomAccessPoints.shift();
     }
-    this.#operation = { type: "remove" };
-    sourceBuffer.remove(0, removeEnd);
+    // The sound goes with the picture it was heard with, whichever of them ran
+    // out of room.
+    for (const track of tracks) {
+      track.removeEnd = removeEnd;
+      this.#pump(track);
+    }
   }
 
   /** How far past the playhead the buffer reaches, in seconds. */
   #ahead(): number {
-    const buffered = this.#sourceBuffer?.buffered;
-    if (!buffered || buffered.length === 0) return 0;
-    return buffered.end(buffered.length - 1) - this.#currentTime;
+    const end = this.#buffered()?.end;
+    return end === undefined ? 0 : end - this.#currentTime;
   }
 
   #updateRoom(): void {
+    const tracks = this.#tracks;
+    const queuedBytes = tracks
+      .flatMap((track) => track.queue)
+      .reduce((total, { data }) => total + data.byteLength, 0);
     const room =
-      !this.#quotaBlocked &&
+      !tracks.some((track) => track.full) &&
       this.#streaming &&
       this.#ahead() < this.#options.maxAheadSeconds &&
-      this.#queuedBytes < this.#options.queueHighWaterMark &&
-      this.#queue.length < QUEUE_HIGH_WATER_FRAGMENTS;
+      queuedBytes < this.#options.queueHighWaterMark &&
+      tracks.every((track) => track.queue.length < QUEUE_HIGH_WATER_FRAGMENTS);
     if (this.#room.set(room)) this.#options.onReadyChange?.(room);
   }
 
@@ -640,7 +748,8 @@ export class MseSink implements FragmentSink {
    * now. Both look the same from where the conversion sits.
    */
   #updateBlocked(): void {
-    const blocked = this.#quotaBlocked || !this.#streaming;
+    const blocked =
+      this.#tracks.some((track) => track.full) || !this.#streaming;
     if (blocked === this.#blocked) return;
     this.#blocked = blocked;
     this.#options.onBlocked?.(blocked);
@@ -648,8 +757,11 @@ export class MseSink implements FragmentSink {
 
   /** Wake `finish`, either because everything is appended or because we gave up. */
   #settleDrain(force: boolean): void {
-    if (!force && (!this.#ending || this.#queue.length > 0 || this.#operation))
-      return;
+    if (!force) {
+      if (!this.#ending) return;
+      if (this.#tracks.some((track) => track.queue.length > 0 || track.busy))
+        return;
+    }
     const waiting = this.#drained;
     this.#drained = [];
     for (const resolve of waiting) resolve();

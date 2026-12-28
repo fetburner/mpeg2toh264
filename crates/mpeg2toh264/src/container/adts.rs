@@ -33,6 +33,17 @@ pub struct AacConfig {
 pub struct AacFrame {
     pub data: Vec<u8>,
     pub config: AacConfig,
+    /// Where the source had it, once whoever read the packet has said.
+    pub(crate) stamp: Option<AacStamp>,
+}
+
+/// Where the source had one access unit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct AacStamp {
+    /// Its timestamp, in 90 kHz units.
+    pub pts: u64,
+    /// The packet it came in, counted across every sound stream together.
+    pub packet: u64,
 }
 
 /// AAC access units needed through an absolute 90 kHz video decode time. The
@@ -44,7 +55,7 @@ pub fn aac_frame_count_through_video_time(video_time: i64, sample_rate: u32) -> 
 }
 
 /// Incrementally remove ADTS headers without touching AAC payload bits.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AdtsStream {
     pending: Vec<u8>,
     current_config: Option<AacConfig>,
@@ -425,6 +436,7 @@ pub fn silent_frame(config: &AacConfig) -> Option<AacFrame> {
     Some(AacFrame {
         data: out.data,
         config: config.clone(),
+        stamp: None,
     })
 }
 
@@ -604,6 +616,15 @@ impl AdtsStream {
     /// stereo pair, as the last frame to walk had it.
     pub fn is_dual_mono(&self) -> bool {
         self.is_dual_mono
+    }
+
+    pub(crate) fn audio_gain(&self) -> AudioGain {
+        self.audio_gain
+    }
+
+    /// Which service of a dual-mono stream the sound is taken from.
+    pub(crate) fn dual_mono(&self) -> DualMono {
+        self.dual_mono
     }
 
     /// Drop an access unit cut by transport loss and search for framing anew.
@@ -806,7 +827,11 @@ impl AdtsStream {
             if steps != 0 {
                 raise_global_gain(&mut data, sampling_frequency_index, steps);
             }
-            output.push(AacFrame { data, config });
+            output.push(AacFrame {
+                data,
+                config,
+                stamp: None,
+            });
             at += frame_length;
         }
         self.pending.drain(..at);

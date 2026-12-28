@@ -45,7 +45,8 @@ class FakeMediaSource extends EventTarget {
 
   readyState = "open";
   duration = Number.NaN;
-  sourceBuffer = new FakeSourceBuffer();
+  sourceBuffers = [];
+  ended = 0;
 
   constructor() {
     super();
@@ -53,10 +54,14 @@ class FakeMediaSource extends EventTarget {
   }
 
   addSourceBuffer() {
-    return this.sourceBuffer;
+    const sourceBuffer = new FakeSourceBuffer();
+    this.sourceBuffers.push(sourceBuffer);
+    return sourceBuffer;
   }
 
-  endOfStream() {}
+  endOfStream() {
+    this.ended++;
+  }
 }
 
 const output = join(tmpdir(), `mpeg2toh264-mse-test-${process.pid}.mjs`);
@@ -71,30 +76,104 @@ try {
     platform: "browser",
   });
   const { MseSink } = await import(pathToFileURL(output));
-  const sink = new MseSink({
+  const options = {
     queueHighWaterMark: 1024 * 1024,
     maxAheadSeconds: 8,
     keepBehindSeconds: 10,
     seek() {},
+  };
+  const bytes = (value) => new Uint8Array([value]).buffer;
+  const picture = (value) => ({
+    mimeCodec: "video/mp4; codecs=avc1.640028",
+    data: bytes(value),
   });
-  const oldInit = new Uint8Array([1]).buffer;
-  const oldMedia = new Uint8Array([2]).buffer;
-  const newInit = new Uint8Array([3]).buffer;
-  const newMedia = new Uint8Array([4]).buffer;
+  const sound = (value) => ({
+    mimeCodec: "audio/mp4; codecs=mp4a.40.2",
+    data: bytes(value),
+  });
+  const appended = (sourceBuffer) =>
+    sourceBuffer.appended.map((data) => new Uint8Array(data)[0]);
+  const settle = (...sourceBuffers) => {
+    while (sourceBuffers.some((sourceBuffer) => sourceBuffer.updating))
+      for (const sourceBuffer of sourceBuffers)
+        if (sourceBuffer.updating) sourceBuffer.complete();
+  };
 
-  await sink.open("video/mp4; codecs=avc1.640028", oldInit);
-  const sourceBuffer = sink.mediaSource.sourceBuffer;
-  sink.push(oldMedia, 0, true);
-  sink.reset();
-  await sink.open("video/mp4; codecs=avc1.640028", newInit);
-  sink.push(newMedia, 10, true);
+  // A reset empties each buffer before anything of the new stretch goes in,
+  // even with an append of the old one still under way.
+  {
+    const sink = new MseSink(options);
+    await sink.open(picture(1), sound(2));
+    const [video, audio] = sink.mediaSource.sourceBuffers;
+    sink.push(bytes(3), bytes(4), 0, true);
+    sink.reset();
+    await sink.open(picture(5), sound(6));
+    sink.push(bytes(7), bytes(8), 10, true);
+    settle(video, audio);
+    for (const sourceBuffer of [video, audio])
+      assert.deepEqual(sourceBuffer.removed, [[0, Number.POSITIVE_INFINITY]]);
+    assert.deepEqual(appended(video), [1, 5, 7]);
+    assert.deepEqual(appended(audio), [2, 6, 8]);
+  }
 
-  sourceBuffer.complete();
-  assert.deepEqual(sourceBuffer.removed, [[0, Number.POSITIVE_INFINITY]]);
-  sourceBuffer.complete();
-  assert.equal(sourceBuffer.appended[1], newInit);
-  sourceBuffer.complete();
-  assert.equal(sourceBuffer.appended[2], newMedia);
+  // Other sound goes in behind the sound already on its way, so that it takes
+  // the place of that too, and the picture's buffer has no part in it. Appending
+  // opens a stream that was ended, so it can be ended again.
+  {
+    let replaced = 0;
+    const sink = new MseSink({ ...options, onSoundReplaced: () => replaced++ });
+    await sink.open(picture(1), sound(2));
+    const [video, audio] = sink.mediaSource.sourceBuffers;
+    sink.push(bytes(3), bytes(4), 0, true);
+    sink.replaceSound([
+      { init: sound(5), data: bytes(6) },
+      { init: null, data: bytes(7) },
+    ]);
+    const finished = sink.finish();
+    // Said once, when the last of it is in and not before.
+    for (let count = 0; count < 4; count++) audio.complete();
+    assert.deepEqual(appended(audio), [2, 4, 5, 6, 7]);
+    assert.equal(replaced, 0);
+    settle(video, audio);
+    await finished;
+    assert.equal(replaced, 1);
+    assert.deepEqual(appended(video), [1, 3]);
+    assert.deepEqual(appended(audio), [2, 4, 5, 6, 7]);
+    assert.equal(sink.mediaSource.ended, 1);
+    sink.replaceSound([{ init: null, data: bytes(8) }]);
+    const again = sink.finish();
+    assert.equal(sink.mediaSource.ended, 1);
+    settle(audio);
+    await again;
+    assert.equal(sink.mediaSource.ended, 2);
+  }
+
+  // A duration waits for both buffers to be idle at once, which two queues
+  // taking turns would never be on their own.
+  {
+    const sink = new MseSink(options);
+    await sink.open(picture(1), sound(2));
+    const [video, audio] = sink.mediaSource.sourceBuffers;
+    for (let count = 0; count < 4; count++)
+      sink.push(bytes(3), bytes(4), count, true);
+    sink.setDuration(60);
+    video.complete();
+    assert.equal(video.updating, false);
+    assert.ok(Number.isNaN(sink.mediaSource.duration));
+    audio.complete();
+    assert.equal(sink.mediaSource.duration, 60);
+    assert.ok(video.updating && audio.updating);
+  }
+
+  // A stream with no sound in it has one buffer.
+  {
+    const sink = new MseSink(options);
+    await sink.open(picture(1), null);
+    sink.push(bytes(3), null, 0, true);
+    const { sourceBuffers } = sink.mediaSource;
+    settle(...sourceBuffers);
+    assert.deepEqual(sourceBuffers.map(appended), [[1, 3]]);
+  }
 } finally {
   delete globalThis.MediaSource;
   await unlink(output).catch(() => {});
