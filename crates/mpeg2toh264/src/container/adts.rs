@@ -35,6 +35,10 @@ pub struct AacFrame {
     pub config: AacConfig,
     /// Where the source had it, once whoever read the packet has said.
     pub(crate) stamp: Option<AacStamp>,
+    /// Ticks between where the access unit before it ends and where this one
+    /// belongs, for the first one coded at another sample rate. Nothing in
+    /// between lines up with either of them.
+    pub(crate) lag: u32,
 }
 
 /// Where the source had one access unit.
@@ -437,6 +441,7 @@ pub fn silent_frame(config: &AacConfig) -> Option<AacFrame> {
         data: out.data,
         config: config.clone(),
         stamp: None,
+        lag: 0,
     })
 }
 
@@ -831,6 +836,7 @@ impl AdtsStream {
                 data,
                 config,
                 stamp: None,
+                lag: 0,
             });
             at += frame_length;
         }

@@ -44,6 +44,11 @@ const MAX_CONCEALED_AUDIO_FRAMES: u64 = 8;
 /// the presentation instead -- see [`Session::open_a_gap`].
 const MAX_HELD_TICKS: i64 = 30 * TIMESCALE as i64;
 
+/// How far sound at another sample rate may begin before the sound in front of
+/// it ends and still be taken to follow it, for the rounding of timestamps: a
+/// millisecond.
+const RATE_JOIN_SLACK_TICKS: i64 = TIMESCALE as i64 / 1000;
+
 /// How much of the sound already read is kept, across every stream of it, for
 /// [`Session::replace_audio`] to go back over.
 ///
@@ -462,7 +467,11 @@ pub struct Session {
     sequence_number: u32,
     /// Where the next fragment starts, in 90 kHz ticks.
     video_presentation_start: u64,
+    /// Access units laid down since `audio_origin_ticks`, all of them at
+    /// `audio_track_rate`.
     audio_frames_emitted: u64,
+    /// The sample rate the track is being counted in, once anything is on it.
+    audio_track_rate: Option<u32>,
     gops_emitted: usize,
     media_bytes_since_random_access: usize,
     initialized: bool,
@@ -517,7 +526,11 @@ pub struct Session {
     /// Whether the sound is being joined from another elementary stream, and so
     /// may be carrying moments that have already been laid down.
     audio_realigning: bool,
-    /// Where the audio track begins on the shared timeline, once it is fixed.
+    /// What the next access unit to be kept is to be given as its
+    /// [`AacFrame::lag`].
+    audio_lag: u32,
+    /// Where the audio track begins on the shared timeline, once it is fixed,
+    /// or where it was when its sample rate last changed.
     audio_origin_ticks: u64,
     /// The PES timestamp presentation time zero stands for. Supplied by a
     /// caller resuming mid-file, and worked out from the stream otherwise.
@@ -660,7 +673,10 @@ impl Session {
         }
         let relaid = match (wanted, &self.described_audio) {
             (Some(wanted), Some(described))
-                if self.sound_apart && self.initialized && self.audio_frames_before_origin == 0 =>
+                if self.sound_apart
+                    && self.initialized
+                    && self.audio_frames_before_origin == 0
+                    && self.audio_track_rate == Some(described.sample_rate) =>
             {
                 self.relay_sound(wanted, service, described.sample_rate)
             }
@@ -684,6 +700,7 @@ impl Session {
         self.adts.select_dual_mono(service);
         self.audio_pid = wanted;
         self.audio_realigning = false;
+        self.audio_lag = 0;
         self.audio_clock_start_pts = Some(relaid.clock.stamp.pts);
         self.audio_clock_frames = (relaid.next - relaid.clock.index) as u64;
         self.audio_clock_sample_rate = Some(relaid.sample_rate);
@@ -768,6 +785,7 @@ impl Session {
         let pending = self
             .pending_audio
             .iter()
+            .take_while(|frame| frame.config.sample_rate == sample_rate)
             .enumerate()
             .filter_map(|(at, frame)| {
                 Some(Anchor {
@@ -984,6 +1002,7 @@ impl Session {
             sequence_number: 1,
             video_presentation_start: 0,
             audio_frames_emitted: 0,
+            audio_track_rate: None,
             gops_emitted: 0,
             media_bytes_since_random_access: 0,
             initialized: false,
@@ -1008,6 +1027,7 @@ impl Session {
             audio_clock_frames: 0,
             audio_clock_sample_rate: None,
             audio_realigning: false,
+            audio_lag: 0,
             audio_origin_ticks: 0,
             timeline_origin: origin_ticks.map(|ticks| ticks as i64),
             time_zero: TimeZero::Preroll,
@@ -1314,13 +1334,22 @@ impl Session {
         };
         let rate = first.config.sample_rate;
         let Some(pts) = pts else {
+            if self.audio_clock_sample_rate != Some(rate) {
+                // Counted from the first timestamp there is at this rate.
+                self.audio_clock_start_pts = None;
+                self.audio_clock_sample_rate = Some(rate);
+            }
             self.audio_clock_frames += frames.len() as u64;
             return;
         };
         if self.audio_clock_sample_rate != Some(rate) || self.audio_clock_start_pts.is_none() {
+            let reached = self.audio_clock_reached();
             self.audio_clock_start_pts = Some(pts);
             self.audio_clock_frames = 0;
             self.audio_clock_sample_rate = Some(rate);
+            if let Some(reached) = reached {
+                self.join_at_another_rate(reached, pts, rate);
+            }
         }
         let mut elapsed =
             ticks_since(self.audio_clock_start_pts.unwrap() as i64, pts as i64) as i64;
@@ -1375,6 +1404,46 @@ impl Session {
             self.audio_clock_frames = 0;
         }
         self.audio_clock_frames += frames.len() as u64;
+        if let Some(first) = frames.first_mut() {
+            first.lag = std::mem::take(&mut self.audio_lag);
+        }
+    }
+
+    /// The timestamp the sound read so far runs up to.
+    fn audio_clock_reached(&self) -> Option<i64> {
+        let rate = self.audio_clock_sample_rate?;
+        let read = self.audio_clock_frames * AAC_FRAME_SAMPLES * TIMESCALE / rate as u64;
+        // What was to come first was never kept, nor then the wait for it.
+        let waited = self.audio_lag as i64;
+        Some(self.audio_clock_start_pts? as i64 + read as i64 - waited)
+    }
+
+    /// Start counting sound at another sample rate, `pts` being where its first
+    /// access unit is and `reached` where the sound before it ends.
+    ///
+    /// The two have no access units in common to count by, so the clock is set
+    /// for what they overlap by to be dropped, or what is missing between them
+    /// to be filled, in whole access units of the new rate. The part of one
+    /// left over becomes the first one's [`AacFrame::lag`].
+    fn join_at_another_rate(&mut self, reached: i64, pts: u64, rate: u32) {
+        let ahead = signed_ticks_since(reached.rem_euclid(PTS_MODULUS), pts as i64);
+        if ahead.abs() > MAX_HELD_TICKS {
+            // A jump, which the picture has to say what becomes of.
+            return;
+        }
+        let unit = (AAC_FRAME_SAMPLES * TIMESCALE) as f64 / rate as f64;
+        if ahead < 0 {
+            let behind = (-ahead - RATE_JOIN_SLACK_TICKS).max(0) as f64;
+            let covered = (behind / unit).ceil();
+            self.audio_clock_frames = covered as u64;
+            self.audio_lag = (covered * unit + ahead as f64).max(0.0) as u32;
+            self.audio_realigning = covered > 0.0;
+        } else {
+            let missing = (ahead as f64 / unit).floor();
+            let filled = round_half_up(missing * unit) as i64;
+            self.audio_clock_start_pts = Some((pts as i64 - filled).rem_euclid(PTS_MODULUS) as u64);
+            self.audio_lag = (ahead - filled).max(0) as u32;
+        }
     }
 
     /// Whether the fragment about to be emitted opens at an IDR. This includes
@@ -1546,7 +1615,8 @@ impl Session {
     /// not.
     fn open_a_gap(&mut self, gap: u64, start: i64) {
         self.video_presentation_start += gap;
-        if let Some(rate) = self.audio_config.as_ref().map(|config| config.sample_rate) {
+        let newest = self.audio_config.as_ref().map(|config| config.sample_rate);
+        if let Some(rate) = self.audio_track_rate.or(newest) {
             // The sound is laid down access unit by access unit, so its gap is
             // a count of the units that would have filled it.
             let frames = aac_frame_count_through_video_time(gap as i64, rate).max(0) as u64;
@@ -1563,10 +1633,13 @@ impl Session {
         let Some(first) = self.pending_audio.first() else {
             return take;
         };
+        // One that has to wait for its place opens a fragment too, since what a
+        // fragment holds follows on without a break.
         self.pending_audio
             .iter()
             .take(take)
-            .position(|frame| frame.config != first.config)
+            .enumerate()
+            .position(|(at, frame)| frame.config != first.config || (at > 0 && frame.lag > 0))
             .unwrap_or(take)
     }
 
@@ -1651,12 +1724,14 @@ impl Session {
         if !final_flush && self.audio_frames_before_origin > 0 {
             return Ok(None);
         }
+        self.count_in_next_rate();
+        let rate = self.audio_track_rate.unwrap_or(config.sample_rate);
         let video_duration = mpeg2_fragment_duration(plan.timeline(), plan.lead_in(starts_at_idr));
         // Audio is measured from where the audio track itself starts, not
         // from where the video does.
         let through = (self.video_presentation_start + video_duration) as i64
             - self.audio_origin_ticks as i64;
-        let desired = aac_frame_count_through_video_time(through, config.sample_rate);
+        let desired = aac_frame_count_through_video_time(through, rate);
         let wanted = (desired - self.audio_frames_emitted as i64).max(0) as usize;
         if !final_flush && self.pending_audio.len() < wanted {
             return Ok(None);
@@ -1820,8 +1895,43 @@ impl Session {
         }
     }
 
+    /// Take up the sample rate of the sound that goes out next.
+    ///
+    /// The track is counted in access units, which last as long as their sample
+    /// rate says. So a count that goes on across a change of it would put
+    /// everything after it as far out as what came before is long. The count
+    /// starts again instead, from the time the old one had reached.
+    fn count_in_next_rate(&mut self) {
+        let Some(next) = self.pending_audio.first_mut() else {
+            return;
+        };
+        let rate = next.config.sample_rate;
+        let lag = std::mem::take(&mut next.lag);
+        if lag > 0 || self.audio_track_rate.is_some_and(|last| last != rate) {
+            self.audio_origin_ticks = self.audio_track_ticks() + lag as u64;
+            self.audio_frames_emitted = 0;
+            // Places on the track are counts too, and those were in the old one.
+            self.anchors.clear();
+        }
+        self.audio_track_rate = Some(rate);
+    }
+
+    /// Where the sound that has gone out ends on the shared timeline.
+    fn audio_track_ticks(&self) -> u64 {
+        let Some(rate) = self.audio_track_rate else {
+            return self.audio_origin_ticks;
+        };
+        let samples = (self.audio_frames_emitted * AAC_FRAME_SAMPLES * TIMESCALE) as f64;
+        self.audio_origin_ticks + round_half_up(samples / rate as f64) as u64
+    }
+
     /// Decode time of the next audio sample, in the audio track's own timescale.
     fn audio_base_decode_time(&self, rate: u32) -> u64 {
+        if self.audio_track_rate.is_some_and(|last| last != rate) {
+            // A fragment with no sound in it, described by what follows it.
+            let ticks = self.audio_track_ticks() as f64;
+            return round_half_up(ticks * rate as f64 / TIMESCALE as f64) as u64;
+        }
         self.audio_decode_time_at(self.audio_frames_emitted, rate)
     }
 
