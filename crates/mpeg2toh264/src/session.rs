@@ -1281,23 +1281,38 @@ impl Session {
                     if let Some(config) = frames.last().map(|frame| frame.config.clone()) {
                         self.audio_config = Some(config);
                     }
-                    let read = frames.len();
-                    self.conceal_audio_gap(packet.pts, &mut frames);
-                    if let (Some(pts), Some(first)) = (packet.pts, frames.first()) {
-                        // What was put in front of the packet's own access
-                        // units has no place in the source to be stamped with,
-                        // and what was taken from there moves the rest along.
-                        let unit = (AAC_FRAME_SAMPLES * TIMESCALE) as f64
-                            / first.config.sample_rate as f64;
-                        let filled = frames.len().saturating_sub(read);
-                        let covered = read.saturating_sub(frames.len()) as u64;
-                        let stamp = AacStamp {
-                            pts,
-                            packet: number,
-                        };
-                        stamp_frames(&mut frames[filled..], stamp, covered, unit);
+                    // The sample rate can change within a packet as well as
+                    // between two, and each side of it is measured in its own
+                    // access units: the packet's timestamp is for the first of
+                    // them, and what follows is as far on as those before it
+                    // are long.
+                    let mut pts = packet.pts;
+                    while let Some(rate) = frames.first().map(|first| first.config.sample_rate) {
+                        let read = frames
+                            .iter()
+                            .take_while(|frame| frame.config.sample_rate == rate)
+                            .count();
+                        let rest = frames.split_off(read);
+                        let unit = (AAC_FRAME_SAMPLES * TIMESCALE) as f64 / rate as f64;
+                        self.conceal_audio_gap(pts, &mut frames);
+                        if let Some(pts) = pts {
+                            // What was put in front of the packet's own access
+                            // units has no place in the source to be stamped
+                            // with, and what was taken from there moves the
+                            // rest along.
+                            let filled = frames.len().saturating_sub(read);
+                            let covered = read.saturating_sub(frames.len()) as u64;
+                            let stamp = AacStamp {
+                                pts,
+                                packet: number,
+                            };
+                            stamp_frames(&mut frames[filled..], stamp, covered, unit);
+                        }
+                        self.pending_audio.extend(frames);
+                        frames = rest;
+                        let span = round_half_up(read as f64 * unit) as u64;
+                        pts = pts.map(|pts| (pts + span) % PTS_MODULUS as u64);
                     }
-                    self.pending_audio.extend(frames);
                 }
                 ElementaryKind::PrivateStream1 | ElementaryKind::PrivateStream2 => {
                     out.push(Fragment::PrivateStream {
