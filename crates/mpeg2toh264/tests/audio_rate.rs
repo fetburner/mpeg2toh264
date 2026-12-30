@@ -46,6 +46,8 @@ struct Sound {
     packet: usize,
     /// Seconds of it that never arrived.
     lost: std::ops::Range<f64>,
+    /// Seconds of it whose packets carry no timestamp.
+    untimed: std::ops::Range<f64>,
 }
 
 impl Sound {
@@ -56,7 +58,14 @@ impl Sound {
             rates: vec![(0.0, rate)],
             packet: 3,
             lost: 0.0..0.0,
+            untimed: 0.0..0.0,
         }
+    }
+
+    fn rate_at(&self, time: f64) -> u32 {
+        let reached = |&&(from, _): &&(f64, u32)| time >= from - 1e-9;
+        let rate = self.rates.iter().rev().find(reached);
+        rate.expect("a rate from the start").1
     }
 
     /// Every packet up to `end`: its timestamp and what is in it. An access
@@ -65,16 +74,10 @@ impl Sound {
         let mut out = Vec::new();
         let mut time = 0.0;
         while time < end {
-            let rate = self
-                .rates
-                .iter()
-                .rev()
-                .find(|&&(from, _)| time >= from - 1e-9)
-                .expect("a rate from the start")
-                .1;
             let begins = time;
             let mut data = Vec::new();
             for _ in 0..self.packet {
+                let rate = self.rate_at(time);
                 let ms = (time * 1000.0f64).round() as usize;
                 let unit = [0x20, self.mark, (ms >> 8) as u8, ms as u8, 0x55, self.mark];
                 data.extend(adts_frame_with_payload(rate_index(rate), 2, &unit));
@@ -97,7 +100,7 @@ fn mux(copies: usize, sounds: &[Sound]) -> Vec<u8> {
     let end = copies as f64 * group as f64 / 90_000.0;
     let packets: Vec<_> = sounds
         .iter()
-        .map(|sound| (sound.pid, sound.packets(end)))
+        .map(|sound| (sound, sound.packets(end)))
         .collect();
     let mut continuity = HashMap::new();
     let mut out = Vec::new();
@@ -111,15 +114,15 @@ fn mux(copies: usize, sounds: &[Sound]) -> Vec<u8> {
         }];
         let mut due: Vec<_> = packets
             .iter()
-            .flat_map(|(pid, packets)| packets.iter().map(move |packet| (*pid, packet)))
+            .flat_map(|(sound, packets)| packets.iter().map(move |packet| (*sound, packet)))
             .filter(|(_, (pts, _))| span.contains(pts))
             .collect();
         due.sort_by_key(|(_, (pts, _))| *pts);
-        units.extend(due.into_iter().map(|(pid, (pts, data))| PesUnit {
-            pid,
+        units.extend(due.into_iter().map(|(sound, (pts, data))| PesUnit {
+            pid: sound.pid,
             stream_id: 0xc0,
             payload: data,
-            pts: Some(*pts),
+            pts: (!sound.untimed.contains(&((pts - START) as f64 / 90_000.0))).then_some(*pts),
         }));
         out.extend(mux_transport_stream(&streams, &units, &mut continuity));
     }
@@ -352,6 +355,36 @@ fn a_stream_that_changes_its_own_rate_stays_in_place() {
 }
 
 #[test]
+fn a_rate_that_changes_within_a_packet_stays_in_place() {
+    const PACKET: usize = 8;
+    for (from, to) in [(48_000, 32_000), (32_000, 48_000), (48_000, 44_100)] {
+        // How much of the packet is at the new rate decides how far off it is
+        // to measure all of it in the old one.
+        for left in [1, 4, 7] {
+            let mut sound = Sound::at(AUDIO_PID, MAIN, from);
+            sound.packet = PACKET;
+            let packet = seconds_of(15 * PACKET, from);
+            let changes = packet + seconds_of(left, from);
+            sound.rates.push((changes, to));
+            // With a timestamp on that packet, and without.
+            for untimed in [0.0..0.0, packet - 0.001..packet + 0.001] {
+                sound.untimed = untimed;
+                let stream = mux(COPIES / 2, std::slice::from_ref(&sound));
+                for session in [apart(), Session::new(TranscodeOptions::default())] {
+                    let track = play(session, &stream, &[]);
+                    track.assert_in_place();
+                    let length = seconds_of(1, to);
+                    let turned = |unit: &&Unit| (unit.length - length).abs() < 1e-9;
+                    let first = track.units.iter().find(turned);
+                    assert!((first.expect("the second rate").source - changes).abs() < 0.001);
+                    assert!(track.end() > changes + 1.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sound_lost_where_the_rate_changes_leaves_the_rest_in_place() {
     let mut sound = Sound::at(AUDIO_PID, MAIN, 48_000);
     let changes = seconds_of(3 * 40, 48_000);
@@ -411,6 +444,36 @@ fn sound_at_the_new_rate_can_still_be_replaced() {
     };
     over.lay_over(&laid);
     assert!(over.units.iter().all(|unit| unit.mark == THIRD));
+    for unit in &over.units {
+        assert!(unit.off().abs() < 0.017, "{unit:?}");
+    }
+}
+
+#[test]
+fn sound_after_a_change_within_a_packet_can_still_be_replaced() {
+    let mut first = Sound::at(AUDIO_PID, MAIN, 48_000);
+    first.packet = 8;
+    let changes = seconds_of(8 * 15 + 1, 48_000);
+    first.rates.push((changes, 32_000));
+    let stream = mux(COPIES, &[first, Sound::at(OTHER_AUDIO_PID, OTHER, 32_000)]);
+    let mut session = apart();
+    let mut track = Track::default();
+    for chunk in stream[..stream.len() / 2].chunks(4 * 1024) {
+        for fragment in session.push(chunk).unwrap() {
+            track.take(&fragment);
+        }
+    }
+    let laid = session
+        .replace_audio(Some(OTHER_AUDIO_PID), None, 0.0)
+        .unwrap();
+    let start = laid.first().expect("it goes back").start;
+    assert!((start - LEAD - changes).abs() < 0.033);
+    let mut over = Track {
+        rate: 32_000,
+        units: Vec::new(),
+    };
+    over.lay_over(&laid);
+    assert!(over.units.iter().all(|unit| unit.mark == OTHER));
     for unit in &over.units {
         assert!(unit.off().abs() < 0.017, "{unit:?}");
     }
